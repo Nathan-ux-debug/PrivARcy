@@ -137,6 +137,36 @@ async def _connect_paired_device(client, service, device_id, secret, context):
     return websocket, authenticated
 
 
+def test_paired_phone_can_reconnect_after_camera_stop():
+    identity = PhonePairingIdentity()
+    store = MemoryPhoneDeviceStore(identity.device_id)
+    device_id = secrets.token_hex(16)
+    secret = secrets.token_bytes(32)
+    store.add_device(device_id, "Phone", secret)
+    service = PhonePairingService(identity=identity, device_store=store).start()
+
+    async def exercise():
+        context = ssl.create_default_context(cadata=service._ca_pem.decode("ascii"))
+        async with ClientSession() as client:
+            for _ in range(2):
+                websocket, authenticated = await _connect_paired_device(
+                    client, service, device_id, secret, context
+                )
+                assert authenticated["type"] == "authenticated"
+                await websocket.send_json({"type": "stop"})
+                stopped = await asyncio.wait_for(websocket.receive_json(), timeout=5)
+                assert stopped == {"type": "state", "state": "disconnected"}
+                with service._status_lock:
+                    assert device_id not in service._active_device_ids
+                assert service.status == "waiting_for_phone"
+                await websocket.close()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        service.stop()
+
+
 def test_paired_device_authentication_is_fresh_and_streams_are_exclusive():
     identity = PhonePairingIdentity()
     store = MemoryPhoneDeviceStore(identity.device_id)

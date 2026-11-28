@@ -43,6 +43,7 @@ class PairingClient {
   StreamSubscription<dynamic>? _socketSubscription;
   Completer<Map<String, dynamic>>? _responseCompleter;
   Completer<void>? _firstVideoFrame;
+  Completer<void>? _stopCompleter;
   String? _expectedResponse;
   bool _stopped = false;
   bool _connected = false;
@@ -115,6 +116,7 @@ class PairingClient {
             'The video connection to PrivARcy was interrupted.',
           ),
         );
+        _completeStop();
         if (!_stopped) {
           _connected = false;
           onStatus('Connection lost. Reconnect to your paired PC.');
@@ -131,6 +133,7 @@ class PairingClient {
           );
           onStatus('Connection lost. Reconnect to your paired PC.');
         }
+        _completeStop();
       },
       cancelOnError: true,
     );
@@ -461,6 +464,15 @@ class PairingClient {
         firstFrame.complete();
       }
       onStatus('PrivARcy received the first frame. Local redaction is active.');
+    } else if (type == 'state' && decoded['state'] == 'disconnected') {
+      _completeStop();
+    }
+  }
+
+  void _completeStop() {
+    final stopped = _stopCompleter;
+    if (stopped != null && !stopped.isCompleted) {
+      stopped.complete();
     }
   }
 
@@ -481,12 +493,23 @@ class PairingClient {
     _firstVideoFrame = null;
     _downloadClient?.close(force: true);
     _downloadClient = null;
-    _httpClient?.close(force: true);
+    final httpClient = _httpClient;
     _httpClient = null;
     final socket = _socket;
     _socket = null;
     if (!wasStopped && socket?.readyState == WebSocket.open) {
+      final stopped = Completer<void>();
+      _stopCompleter = stopped;
       socket!.add(jsonEncode({'type': 'stop'}));
+      try {
+        await stopped.future.timeout(const Duration(seconds: 2));
+      } on TimeoutException {
+        // Continue cleanup if the desktop closed unexpectedly or cannot acknowledge.
+      } finally {
+        if (identical(_stopCompleter, stopped)) {
+          _stopCompleter = null;
+        }
+      }
     }
     await _socketSubscription?.cancel();
     _socketSubscription = null;
@@ -494,7 +517,11 @@ class PairingClient {
     _peer = null;
     await peer?.close();
     await peer?.dispose();
-    await socket?.close();
+    try {
+      await socket?.close();
+    } finally {
+      httpClient?.close(force: true);
+    }
     _failResponse(const SocketException('The paired connection was closed.'));
     _responseCompleter = null;
     _expectedResponse = null;

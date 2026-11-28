@@ -722,6 +722,7 @@ class PhonePairingService:
         ws = web.WebSocketResponse(max_msg_size=65536, heartbeat=20)
         pcs: list[RTCPeerConnection] = []
         owns_stream = False
+        stop_requested = False
         try:
             await ws.prepare(request)
             self._websockets.add(ws)
@@ -801,8 +802,8 @@ class PhonePairingService:
                         await pc.setLocalDescription(answer)
                         await ws.send_json({"type": "answer", "sdp": pc.localDescription.sdp})
                     elif message_type == "stop":
+                        stop_requested = True
                         self._set_status("disconnected")
-                        await ws.close()
                         break
                 elif message.type in (WSMsgType.ERROR, WSMsgType.CLOSE, WSMsgType.CLOSED):
                     break
@@ -831,6 +832,8 @@ class PhonePairingService:
                     self.capture = PhoneFrameCapture()
                     self._frame_seen = False
                     self._last_frame_at = None
+            if stop_requested:
+                await self._acknowledge_stop(ws)
         return ws
 
     async def _device_signaling(self, request: web.Request) -> web.WebSocketResponse:
@@ -859,6 +862,7 @@ class PhonePairingService:
         ws = web.WebSocketResponse(max_msg_size=65536, heartbeat=20)
         pcs: list[RTCPeerConnection] = []
         owns_stream = False
+        stop_requested = False
         try:
             await ws.prepare(request)
             self._websockets.add(ws)
@@ -952,6 +956,7 @@ class PhonePairingService:
                     if state in ("camera_ready", "connection_error"):
                         self._set_status(state)
                 elif payload.get("type") == "stop":
+                    stop_requested = True
                     self._set_status("disconnected")
                     break
                 elif payload.get("type") == "revoke":
@@ -986,7 +991,18 @@ class PhonePairingService:
                 and not other_devices_connected
             ):
                 self._set_status("waiting_for_phone")
+            if stop_requested:
+                await self._acknowledge_stop(ws)
         return ws
+
+    @staticmethod
+    async def _acknowledge_stop(ws: web.WebSocketResponse) -> None:
+        if ws.closed:
+            return
+        try:
+            await ws.send_json({"type": "state", "state": "disconnected"})
+        except (ConnectionError, RuntimeError, web.WebSocketError) as exc:
+            logger.debug("Could not acknowledge the phone stop request: %s", exc)
 
     def paired_devices(self) -> list[dict[str, str]]:
         return self.device_store.list_devices() if self.device_store is not None else []
