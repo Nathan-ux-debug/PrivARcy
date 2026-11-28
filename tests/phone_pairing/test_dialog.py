@@ -96,7 +96,7 @@ def test_live_page_exposes_qr_pairing_without_backend_startup():
     qapp.processEvents()
 
 
-def test_live_page_restores_saved_phone_listener_without_showing_qr():
+def test_live_page_restores_saved_phone_listener_and_reopens_qr():
     qapp = QApplication.instance() or QApplication([])
     restored = PairingView()
 
@@ -114,6 +114,14 @@ def test_live_page_restores_saved_phone_listener_without_showing_qr():
     assert page.pair_button.text() == "Show Phone QR"
     assert page.pairing_dialog is None
 
+    page.pair_button.click()
+    qapp.processEvents()
+
+    assert page.kind.current() == "phone"
+    assert page.pairing_dialog is not None
+    assert page.pairing_dialog.isVisible()
+
+    page.pairing_dialog.close()
     page.pairing_timer.stop()
     page.close()
     page.deleteLater()

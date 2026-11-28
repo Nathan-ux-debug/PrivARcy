@@ -7,7 +7,7 @@ camera preview and is not presented as redacted output.
 ## Requirements
 
 - Flutter with Dart 3.13.4 or later
-- Android SDK/platform tools for Android builds (Android 5.0 / API 21 minimum)
+- Android SDK/platform tools for Android builds (Android 7.0 / API 24 minimum)
 - macOS with Xcode and CocoaPods for iOS builds (iOS 15 minimum)
 - PrivARcy desktop and phone connected to the same non-isolated local Wi-Fi network
 

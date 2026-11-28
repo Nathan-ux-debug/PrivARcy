@@ -13,6 +13,7 @@ from PyQt5.QtWidgets import QApplication
 
 from privarcy import paths
 from privarcy.app import theme
+from privarcy.app.sound_feedback import ButtonSoundFeedback
 from privarcy.app.shell import MainWindow
 
 LOGO = paths.assets_dir() / "privarcy-main-logo.png"
@@ -24,8 +25,9 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("PrivARcy")
     app.setStyleSheet(theme.stylesheet())
+    app._sound_feedback = ButtonSoundFeedback(app)
     window = MainWindow(str(LOGO) if LOGO.exists() else "")
-    window.show()
+    window.showMaximized()                      # opens full-screen-sized, not as a small window
     return app.exec_()
 
 

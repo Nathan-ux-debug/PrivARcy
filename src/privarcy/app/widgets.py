@@ -10,10 +10,10 @@ from PyQt5.QtWidgets import (
     QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from . import theme
+from . import fx, theme
 from .icons import make_icon, make_pixmap
 
-MAX_CONTENT_WIDTH = 1180
+MAX_CONTENT_WIDTH = 1560
 
 
 def label(text: str = "", name: str = "", wrap: bool = False) -> QLabel:
@@ -34,6 +34,8 @@ def button(text: str, kind: str = "", icon: str = "", icon_color: str = "", call
         b.setIcon(make_icon(icon, color, 16))
         b.setIconSize(QSize(16, 16))
     b.setCursor(Qt.PointingHandCursor)
+    if kind == "Primary":
+        fx.glow(b)
     if callback:
         b.clicked.connect(lambda _=False: callback())
     return b
@@ -133,7 +135,10 @@ class Banner(QFrame):
         self.setStyleSheet(f"QFrame {{ background: {bg}; border: 1px solid {theme.rgba(fg, 0.28)}; border-radius: 8px; }}")
         self.text.setStyleSheet(f"color: {fg}; background: transparent; border: none;")
         self.text.setText(text)
+        was_hidden = not self.isVisible()
         self.show()
+        if was_hidden:
+            fx.fade_in(self, 220)
 
 
 class EmptyState(QWidget):
@@ -214,8 +219,9 @@ class PageScroll(QScrollArea):
         super().__init__(parent)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.viewport().setAutoFillBackground(False)
         outer = QWidget()
-        outer.setObjectName("Root")
+        outer.setObjectName("PageRoot")          # transparent so the page gradient shows through
         row = QHBoxLayout(outer)
         row.setContentsMargins(32, 28, 32, 32)
         row.addStretch(1)
@@ -245,8 +251,12 @@ class Page(QWidget):
         self.header_row = QHBoxLayout()
         text = QVBoxLayout()
         text.setSpacing(3)
-        text.addWidget(label(title, "PageTitle"))
-        text.addWidget(label(description, "PageDesc", wrap=True))
+        self.title_label = label(title, "PageTitle")
+        self.desc_label = label(description, "PageDesc", wrap=True)
+        for lab in (self.title_label, self.desc_label):        # header text keeps its natural height (no stretched gaps)
+            lab.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        text.addWidget(self.title_label)
+        text.addWidget(self.desc_label)
         self.header_row.addLayout(text, 1)
         self.header_actions = QHBoxLayout()
         self.header_actions.setSpacing(8)

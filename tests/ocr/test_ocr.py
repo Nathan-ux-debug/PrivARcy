@@ -17,7 +17,15 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from privarcy.ocr import TrOCREngine, OCRError
+from privarcy.ocr import (
+    HANDWRITTEN_MODEL,
+    PRINTED_MODEL,
+    OCRError,
+    OCRResult,
+    TrOCREngine,
+    TrOCRPairEngine,
+)
+from privarcy.ocr.localizer import TextLocalizer
 
 
 class FakeProcessor:
@@ -32,11 +40,17 @@ class FakeModel:
     def __init__(self, text="HELLO WORLD", per_token_max_probs=(0.9, 0.85, 0.95)):
         self.text = text
         self.per_token_max_probs = per_token_max_probs
+        self.generation_options = None
 
     def to(self, device):
         pass  # no-op, mirrors torch.nn.Module.to()
 
-    def generate(self, pixel_values, output_scores, return_dict_in_generate):
+    def generate(self, pixel_values, output_scores, return_dict_in_generate, max_new_tokens):
+        self.generation_options = {
+            "output_scores": output_scores,
+            "return_dict_in_generate": return_dict_in_generate,
+            "max_new_tokens": max_new_tokens,
+        }
         # scores: one "distribution" per generated token — a flat list of
         # floats is enough here since the fallback (non-torch) confidence
         # path just takes max() of each step.
@@ -69,6 +83,19 @@ class TestModelLoading(unittest.TestCase):
         engine = TrOCREngine(model_name="fake", device="cpu", _loader=_fake_loader())
         self.assertEqual(engine.device, "cpu")
 
+    def test_device_move_failure_falls_back_to_cpu(self):
+        class CpuOnlyModel(FakeModel):
+            def to(self, device):
+                if device == "cuda":
+                    raise RuntimeError("CUDA unavailable")
+
+        engine = TrOCREngine(
+            model_name="fake",
+            device="cuda",
+            _loader=lambda _name: (FakeProcessor(), CpuOnlyModel()),
+        )
+        self.assertEqual(engine.device, "cpu")
+
 
 class TestReadRegion(unittest.TestCase):
     def test_returns_expected_text_and_confidence_range(self):
@@ -80,6 +107,17 @@ class TestReadRegion(unittest.TestCase):
         self.assertEqual(result.frame_id, "f1")
         self.assertEqual(result.source_class, "credit_card")
         self.assertEqual(result.bbox, (10, 10, 100, 60))
+        self.assertEqual(engine.model.generation_options["max_new_tokens"], 128)
+
+    def test_explicit_opencv_detector_reports_fallback_not_paddle(self):
+        localizer = TextLocalizer()
+        localizer._paddle_attempted = True
+        localizer._paddle_error = "PaddleOCR initialization failed"
+        status = localizer.detector_status
+        self.assertEqual(status["backend"], "OpenCV fallback")
+        self.assertEqual(status["state"], "fallback")
+        self.assertFalse(status["paddle_available"])
+        self.assertIn("initialization failed", status["reason"])
 
     def test_invalid_frame_raises(self):
         engine = TrOCREngine(model_name="fake", _loader=_fake_loader())
@@ -135,6 +173,83 @@ class TestReadRegions(unittest.TestCase):
         ]
         results = engine.read_regions(_frame(width=200, height=200), regions)
         self.assertEqual(len(results), 2)  # bad one excluded, good ones kept
+
+
+class TestTrOCRPairEngine(unittest.TestCase):
+    def test_loads_both_models_and_uses_the_higher_confidence_result(self):
+        loaded = []
+
+        class FakeRecognizer:
+            def __init__(self, model_name):
+                self.model_name = model_name
+                self.device = "cpu"
+
+            def read_region(self, frame, bbox, frame_id=None, source_class=None):
+                is_handwritten = self.model_name == HANDWRITTEN_MODEL
+                return OCRResult(
+                    text="HANDWRITTEN" if is_handwritten else "PRINTED",
+                    confidence=0.91 if is_handwritten else 0.72,
+                    bbox=bbox,
+                    frame_id=frame_id,
+                    source_class=source_class,
+                )
+
+        def factory(model_name, device):
+            loaded.append(model_name)
+            return FakeRecognizer(model_name)
+
+        engine = TrOCRPairEngine(device="cpu", _engine_factory=factory)
+        result = engine.read_region(_frame(), (5, 6, 70, 40), frame_id="f1")
+
+        self.assertEqual(loaded, [PRINTED_MODEL, HANDWRITTEN_MODEL])
+        self.assertEqual(result.text, "HANDWRITTEN")
+        self.assertEqual(result.recognition_type, "handwritten")
+        self.assertEqual(result.bbox, (5, 6, 70, 40))
+        self.assertTrue(engine.status()["models"]["printed"]["loaded"])
+        self.assertTrue(engine.status()["models"]["handwritten"]["loaded"])
+
+    def test_prefers_nonempty_reading_over_empty_higher_confidence(self):
+        class FakeRecognizer:
+            def __init__(self, model_name):
+                self.model_name = model_name
+                self.device = "cpu"
+
+            def read_region(self, frame, bbox, frame_id=None, source_class=None):
+                empty = self.model_name == PRINTED_MODEL
+                return OCRResult(
+                    text="" if empty else "Handwritten name",
+                    confidence=0.99 if empty else 0.6,
+                    bbox=bbox,
+                )
+
+        engine = TrOCRPairEngine(
+            device="cpu",
+            _engine_factory=lambda model_name, device: FakeRecognizer(model_name),
+        )
+        result = engine.read_region(_frame(), (5, 6, 70, 40))
+        self.assertEqual(result.text, "Handwritten name")
+        self.assertEqual(result.recognition_type, "handwritten")
+
+    def test_uses_available_model_when_the_other_cannot_load(self):
+        def factory(model_name, device):
+            if model_name == HANDWRITTEN_MODEL:
+                raise OCRError("weights unavailable")
+            return FakeModelEngine(model_name)
+
+        engine = TrOCRPairEngine(device="cpu", _engine_factory=factory)
+        result = engine.read_region(_frame(), (5, 6, 70, 40))
+        self.assertEqual(result.text, PRINTED_MODEL)
+        self.assertFalse(engine.status()["models"]["handwritten"]["loaded"])
+        self.assertIn("weights unavailable", engine.status()["models"]["handwritten"]["error"])
+
+
+class FakeModelEngine:
+    def __init__(self, model_name):
+        self.model_name = model_name
+        self.device = "cpu"
+
+    def read_region(self, frame, bbox, frame_id=None, source_class=None):
+        return OCRResult(text=self.model_name, confidence=0.8, bbox=bbox)
 
 
 class TestSerialization(unittest.TestCase):

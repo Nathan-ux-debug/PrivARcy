@@ -12,6 +12,7 @@ from typing import Callable, Optional
 from PyQt5.QtCore import QEvent, QObject, QPoint, QTimer, Qt
 from PyQt5.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from . import fx
 from .icons import make_icon
 
 
@@ -95,9 +96,12 @@ class HoverController(QObject):
         x = top_left.x() + self.anchor.width() - 2
         y = top_left.y() + self.anchor.height() - self.menu.height() if self.align_bottom else top_left.y()
         y = max(8, min(y, self.host.height() - self.menu.height() - 8))
+        was_open = self.menu.isVisible()
         self.menu.move(x, y)
         self.menu.raise_()
         self.menu.show()
+        if not was_open:
+            fx.pop_in(self.menu, dx=-12, ms=210)
         self.anchor.setProperty("flyout_open", True)
 
     def toggle(self) -> None:

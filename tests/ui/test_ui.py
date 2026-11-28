@@ -122,6 +122,27 @@ def test_settings_hover_menu_opens_navigates_and_closes(qapp, window):
     assert not window.profile_menu.isVisible()
 
 
+def test_offline_and_realtime_model_paths_are_saved_separately(qapp, window):
+    page = window.pages["Settings"]
+    window.navigate("Settings")
+    offline_path = window.service.model_paths["offline"]
+    original_realtime_path = window.service.model_paths["realtime"]
+    original_realtime_model = window.service._models["realtime"]
+    realtime_path = "realtime-test.pt"
+    page.offline_model.setText(offline_path)
+    page.realtime_model.setText(realtime_path)
+    try:
+        page.save()
+        assert window.service.model_paths == {"offline": offline_path, "realtime": realtime_path}
+        assert window.settings.value("offline_model_path") == offline_path
+        assert window.settings.value("realtime_model_path") == realtime_path
+    finally:
+        window.service.configure_models(offline_path, original_realtime_path)
+        window.service._models["realtime"] = original_realtime_model
+        window.settings.setValue("realtime_model_path", original_realtime_path)
+        page.realtime_model.setText(original_realtime_path)
+
+
 def test_hover_menu_closes_by_itself_after_the_pointer_leaves(qapp, window):
     window.settings_hover.show()
     window.settings_hover._timer.setInterval(30)
@@ -130,10 +151,10 @@ def test_hover_menu_closes_by_itself_after_the_pointer_leaves(qapp, window):
 
 
 def test_sidebar_collapse_and_expand(qapp, window):
-    window.set_collapsed(True)
+    window.set_collapsed(True, animate=False)
     pump(qapp, 0.05)
     assert window.sidebar.width() < 100 and window.nav_buttons["Dashboard"].text() == ""
-    window.set_collapsed(False)
+    window.set_collapsed(False, animate=False)
     assert window.sidebar.width() >= 260 and "Dashboard" in window.nav_buttons["Dashboard"].text()
 
 
@@ -177,22 +198,26 @@ def test_editor_preview_responds_instantly_to_every_option_without_new_inference
     shot(window, "05_editor_selected")
 
 
-def test_manual_and_magic_blur_in_the_editor(qapp, window):
+def test_manual_blur_in_the_editor(qapp, window, tmp_path):
+    window.open_video(str(make_video(tmp_path / "manual.mp4", frames=3)))
     page = window.pages["Video Processing"]
+    assert pump(qapp, until=lambda: page.analysis is not None, timeout=30), "manual preview did not load"
     page.tabs.set_current("manual")
     page._region_drawn(10, 10, 100, 40)
     assert len(page.plan.manual) == 1 and page.stack.currentIndex() == 1
+    page.method.buttons["Pixelate"].click()
+    assert window.service.config.redaction_method == "Pixelate"
+    pixelated = page.preview.render(page.analysis, page.plan, 0.0).image
+    page.method.buttons["Blur"].click()
     out = page.preview.render(page.analysis, page.plan, 0.0).image
-    assert (out[12:38, 12:98] == 0).all()
-    page._delete_region(page.plan.manual[0])
+    assert not (pixelated == out).all()
+    assert (out[12:38, 12:98] != page.analysis.frame[12:38, 12:98]).any()
+    page.manual.undo()
     assert not page.plan.manual
-    page.tabs.set_current("magic")
-    page._canvas_clicked(5, 5)                                               # nothing there
-    assert page.banner.isVisible() and not page.plan.magic
-    page._canvas_clicked(*(sum(p) / 2 for p in zip(FACE_A[:2], FACE_A[2:])))
-    assert len(page.plan.magic) == 1
-    shot(window, "06_editor_magic")
-    page.plan.magic.clear(); page._refresh_magic()
+    page.manual.tiles["brush"].setChecked(True)
+    page._stroke_drawn([(20, 20), (50, 25), (90, 30)])
+    assert len(page.plan.manual) == 1 and page.plan.manual[0].shape == "brush"
+    page.manual.undo()
     page.tabs.set_current("auto")
 
 

@@ -18,6 +18,8 @@ _MIN_SIDE = 112        # upscale small crops so the model can re-find the face
 
 
 class DeepFaceEmbedder:
+    name = "ArcFace (InsightFace buffalo_s)"
+
     def __init__(self, model_name: str = "buffalo_s"):
         try:
             from insightface.app import FaceAnalysis

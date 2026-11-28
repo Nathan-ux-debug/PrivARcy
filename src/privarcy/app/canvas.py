@@ -10,7 +10,7 @@ from typing import List, Optional
 
 import numpy as np
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
 from . import theme
@@ -23,6 +23,7 @@ class FrameCanvas(QWidget):
     clicked = pyqtSignal(float, float)                 # image px
     rect_drawn = pyqtSignal(float, float, float, float)  # image px: x1, y1, x2, y2
     hovered = pyqtSignal(object)                       # overlay under the mouse or None
+    stroke_drawn = pyqtSignal(object)                  # freehand path in image px: [(x, y), ...] (modes: paint, lasso)
 
     def __init__(self, placeholder: str = "No video selected", parent=None) -> None:
         super().__init__(parent)
@@ -33,7 +34,11 @@ class FrameCanvas(QWidget):
         self._pixmap: Optional[QPixmap] = None
         self._size = (0, 0)
         self.overlays: List = []
-        self.mode = "select"                           # select | draw | magic
+        self.mode = "select"                           # select | draw | paint | lasso
+        self._stroke: List[tuple] = []                 # widget px, while a freehand stroke is being drawn
+        self._cursor_pos: Optional[QPointF] = None
+        self.brush_radius = 24.0                       # image px (brush cursor ring + stroke preview)
+        self.marks: List[dict] = []                    # saved drawings: {'box', 'label', 'tool'}
         self._hover = None
         self._drag: Optional[tuple] = None
         self.show_labels = True
@@ -55,7 +60,17 @@ class FrameCanvas(QWidget):
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
-        self.setCursor({"draw": Qt.CrossCursor, "magic": Qt.PointingHandCursor}.get(mode, Qt.ArrowCursor))
+        self._stroke = []
+        self.setCursor({"draw": Qt.CrossCursor, "lasso": Qt.CrossCursor, "paint": Qt.BlankCursor}.get(mode, Qt.ArrowCursor))
+        self.update()
+
+    def set_brush_radius(self, radius_img_px: float) -> None:
+        self.brush_radius = max(1.0, float(radius_img_px))
+        self.update()
+
+    def set_marks(self, marks) -> None:
+        """Outlines of the user's saved drawings (drawn only while editing them)."""
+        self.marks = list(marks)
         self.update()
 
     def set_busy(self, text: str = "") -> None:
@@ -117,6 +132,8 @@ class FrameCanvas(QWidget):
                 tag = QRectF(wr.x(), max(r.y(), wr.y() - 22), fm.horizontalAdvance(text) + 14, 20)
                 p.setPen(Qt.NoPen); p.setBrush(color); p.drawRoundedRect(tag, 4, 4)
                 p.setPen(QColor("white")); p.drawText(tag, Qt.AlignCenter, text)
+        self._paint_marks(p, font)
+        self._paint_stroke(p)
         if self._drag:
             (x1, y1), (x2, y2) = self._drag
             p.setPen(QPen(QColor(theme.ACCENT), 2, Qt.DashLine)); p.setBrush(QColor(108, 71, 255, 40))
@@ -125,16 +142,90 @@ class FrameCanvas(QWidget):
             p.setPen(Qt.NoPen); p.setBrush(QColor(11, 12, 15, 170)); p.drawRoundedRect(QRectF(r.x() + 10, r.y() + 10, 190, 28), 8, 8)
             p.setPen(QColor("white")); p.drawText(QRectF(r.x() + 10, r.y() + 10, 190, 28), Qt.AlignCenter, self.busy_text)
 
+    def _scale(self) -> float:
+        r = self.image_rect()
+        return r.width() / self._size[0] if self._size[0] else 1.0
+
+    def _paint_marks(self, p: QPainter, font) -> None:
+        if not self.marks:
+            return
+        accent = QColor(theme.ACCENT)
+        for m in self.marks:
+            wr = self.to_widget(m["box"])
+            pen = QPen(accent, 1.5, Qt.DashLine)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(wr, 6, 6)
+            text = m.get("label", "")
+            if text:
+                fm = QFontMetrics(font)
+                tag = QRectF(wr.x(), max(self.image_rect().y(), wr.y() - 22), fm.horizontalAdvance(text) + 14, 20)
+                p.setPen(Qt.NoPen)
+                p.setBrush(accent)
+                p.drawRoundedRect(tag, 4, 4)
+                p.setPen(QColor("white"))
+                p.drawText(tag, Qt.AlignCenter, text)
+
+    def _paint_stroke(self, p: QPainter) -> None:
+        accent = QColor(theme.ACCENT)
+        if self.mode == "paint":
+            radius = self.brush_radius * self._scale()
+            if self._stroke:                                   # the stroke being painted (round brush)
+                path = QPainterPath(QPointF(*self._stroke[0]))
+                for pt in self._stroke[1:]:
+                    path.lineTo(QPointF(*pt))
+                pen = QPen(QColor(108, 71, 255, 105), radius * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                p.setPen(pen)
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(path)
+                if len(self._stroke) == 1:
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(108, 71, 255, 105))
+                    p.drawEllipse(QPointF(*self._stroke[0]), radius, radius)
+            if self._cursor_pos is not None and self.image_rect().contains(self._cursor_pos):   # brush ring
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor(0, 0, 0, 150), 3))
+                p.drawEllipse(self._cursor_pos, radius, radius)
+                p.setPen(QPen(QColor("white"), 1.6))
+                p.drawEllipse(self._cursor_pos, radius, radius)
+        elif self.mode == "lasso" and self._stroke:
+            poly = QPolygonF([QPointF(*pt) for pt in self._stroke])
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(108, 71, 255, 55))
+            p.drawPolygon(poly)                                # translucent fill closes the shape
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor("white"), 3))
+            p.drawPolyline(poly)
+            p.setPen(QPen(accent, 1.8))
+            p.drawPolyline(poly)
+            p.setPen(QPen(accent, 1.4, Qt.DashLine))
+            p.drawLine(QPointF(*self._stroke[-1]), QPointF(*self._stroke[0]))
+
     # ------------------------------------------------------------------ mouse
     def mousePressEvent(self, e) -> None:
         if not self._pixmap or e.button() != Qt.LeftButton or not self.image_rect().contains(e.pos()):
             return
         if self.mode == "draw":
             self._drag = ((e.x(), e.y()), (e.x(), e.y()))
+        elif self.mode in ("paint", "lasso"):
+            self._stroke = [(e.x(), e.y())]
+            self._cursor_pos = QPointF(e.pos())
+            self.update()
         else:
             self.clicked.emit(*self.to_image(e.pos()))
 
     def mouseMoveEvent(self, e) -> None:
+        if self.mode in ("paint", "lasso"):
+            self._cursor_pos = QPointF(e.pos())
+            if self._stroke:
+                r = self.image_rect()
+                x = min(max(float(e.x()), r.left()), r.right())          # keep the path inside the picture
+                y = min(max(float(e.y()), r.top()), r.bottom())
+                lx, ly = self._stroke[-1]
+                if (x - lx) ** 2 + (y - ly) ** 2 >= 4.0:
+                    self._stroke.append((x, y))
+            self.update()
+            return
         if self._drag:
             self._drag = (self._drag[0], (e.x(), e.y()))
             self.update()
@@ -147,6 +238,13 @@ class FrameCanvas(QWidget):
                 self.update()
 
     def mouseReleaseEvent(self, e) -> None:
+        if self.mode in ("paint", "lasso") and self._stroke:
+            pts, self._stroke = self._stroke, []
+            self.update()
+            img = [self.to_image(QPointF(x, y)) for x, y in pts]
+            if self.mode == "paint" or len(img) >= 3:
+                self.stroke_drawn.emit(img)
+            return
         if self._drag:
             (ax, ay), (bx, by) = self._drag
             self._drag = None
@@ -158,6 +256,9 @@ class FrameCanvas(QWidget):
                 self.rect_drawn.emit(max(0.0, x1), max(0.0, y1), min(float(w), x2), min(float(h), y2))
 
     def leaveEvent(self, _e) -> None:
+        self._cursor_pos = None
+        if self.mode == "paint":
+            self.update()
         if self._hover is not None:
             self._hover = None
             self.hovered.emit(None)

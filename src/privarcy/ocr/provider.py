@@ -16,10 +16,13 @@ logger = logging.getLogger(__name__)
 
 
 class OCRProvider:
-    def __init__(self, model_name: str = "microsoft/trocr-base-stage1", device: Optional[str] = None, engine=None) -> None:
-        self.model_name = model_name
+    def __init__(self, model_name: Optional[str] = None, device: Optional[str] = None, engine=None) -> None:
+        # model_name is retained for compatibility with saved settings; the
+        # inference pair is always the two supported pretrained TrOCR models.
+        self.model_name = "microsoft/trocr-base-printed + microsoft/trocr-base-handwritten"
         self.device = device
         self._engine = engine          # injectable (tests / alternative engines)
+        self._localizer = None
         self._error: Optional[str] = None
         self._lock = threading.Lock()
         self._attempted = engine is not None
@@ -33,10 +36,10 @@ class OCRProvider:
                 return self._engine
             self._attempted = True
             try:
-                from .engine import TrOCREngine
+                from .engine import TrOCRPairEngine
 
-                self._engine = TrOCREngine(model_name=self.model_name, device=self.device)
-                logger.info("OCR engine loaded: %s", self.model_name)
+                self._engine = TrOCRPairEngine(device=self.device)
+                logger.info("OCR engines loaded: %s", self.model_name)
             except Exception as exc:
                 self._error = str(exc)
                 logger.warning("OCR unavailable: %s", exc)
@@ -50,21 +53,54 @@ class OCRProvider:
     def loaded(self) -> bool:
         return self._engine is not None
 
+    @property
+    def localizer(self):
+        """Return the shared lazy text detector without initializing PaddleOCR."""
+        if self._localizer is None:
+            with self._lock:
+                if self._localizer is None:
+                    from .localizer import TextLocalizer
+
+                    self._localizer = TextLocalizer()
+        return self._localizer
+
     def status(self) -> dict:
         """Cheap status that does NOT trigger a model load."""
         if self._engine is not None:
-            return {"available": True, "loaded": True, "model": self.model_name, "reason": ""}
+            engine_status = self._engine.status() if hasattr(self._engine, "status") else {}
+            return {
+                "available": True, "loaded": True, "model": self.model_name, "reason": "",
+                "recognizers": engine_status.get("models", {}),
+            }
         if self._error:
-            return {"available": False, "loaded": False, "model": self.model_name, "reason": self._error}
+            return {
+                "available": False, "loaded": False, "model": self.model_name, "reason": self._error,
+                "recognizers": {},
+            }
         try:
             import importlib.util
 
             has_tf = importlib.util.find_spec("transformers") is not None
         except Exception:
             has_tf = False
-        if not has_tf:
+        try:
+            has_torch = importlib.util.find_spec("torch") is not None
+        except Exception:
+            has_torch = False
+        if not has_tf or not has_torch:
             return {
                 "available": False, "loaded": False, "model": self.model_name,
-                "reason": "The 'transformers' package is not installed in this environment (pip install transformers).",
+                "reason": "OCR requires both 'transformers' and 'torch' (install the optional OCR dependencies).",
+                "recognizers": {
+                    "printed": {"model": "microsoft/trocr-base-printed", "loaded": False, "error": ""},
+                    "handwritten": {"model": "microsoft/trocr-base-handwritten", "loaded": False, "error": ""},
+                },
             }
-        return {"available": True, "loaded": False, "model": self.model_name, "reason": "Will load on first use."}
+        return {
+            "available": True, "loaded": False, "model": self.model_name,
+            "reason": "Both models will download automatically on first use.",
+            "recognizers": {
+                "printed": {"model": "microsoft/trocr-base-printed", "loaded": False, "error": ""},
+                "handwritten": {"model": "microsoft/trocr-base-handwritten", "loaded": False, "error": ""},
+            },
+        }

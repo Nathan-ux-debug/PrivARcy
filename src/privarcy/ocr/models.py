@@ -24,6 +24,8 @@ class OCRResult:
                                      (e.g. yolo_detection) thought this region
                                      was (e.g. "document", "credit_card") —
                                      carried through for the rule engine.
+            recognition_type:       "printed" or "handwritten" for the TrOCR model
+                                    that produced the selected result.
     """
 
     text: str
@@ -31,6 +33,7 @@ class OCRResult:
     bbox: Tuple[float, float, float, float]
     frame_id: Optional[str] = None
     source_class: Optional[str] = None
+    recognition_type: Optional[str] = None
 
     def to_dict(self) -> dict:
         x_min, y_min, x_max, y_max = self.bbox
@@ -39,6 +42,7 @@ class OCRResult:
             "confidence": round(float(self.confidence), 4),
             "frame_id": self.frame_id,
             "source_class": self.source_class,
+            "recognition_type": self.recognition_type,
             "bbox": {
                 "x_min": round(float(x_min), 2), "y_min": round(float(y_min), 2),
                 "x_max": round(float(x_max), 2), "y_max": round(float(y_max), 2),

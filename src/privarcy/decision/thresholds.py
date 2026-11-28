@@ -19,7 +19,7 @@ class DecisionThresholds:
                   sent to a reviewer. Default 0.50.
     """
 
-    t_high: float = 0.85
+    t_high: float = 0.70
     t_low: float = 0.50
 
     def __post_init__(self):

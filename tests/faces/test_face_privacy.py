@@ -14,9 +14,11 @@ Run with:
 
 import unittest
 
+import cv2
 import numpy as np
 
 from privarcy.faces import FaceDetector, FaceEmbedder, FaceMatcher, FaceBox, FacePrivacyError
+from privarcy.faces.embedder import _numpy_hog
 
 
 def _random_face_crop(seed: int, size=(80, 80)) -> np.ndarray:
@@ -56,6 +58,15 @@ class TestFaceDetector(unittest.TestCase):
 
 
 class TestFaceEmbedder(unittest.TestCase):
+    def test_embedding_uses_same_hog_algorithm_across_opencv_versions(self):
+        crop = _random_face_crop(9)
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        equalized = cv2.equalizeHist(cv2.resize(gray, (96, 96)))
+        expected = _numpy_hog(equalized)
+        expected /= np.linalg.norm(expected)
+
+        np.testing.assert_allclose(FaceEmbedder().embed(crop), expected)
+
     def test_embedding_is_normalized_and_consistent_shape(self):
         embedder = FaceEmbedder()
         crop = _random_face_crop(1)

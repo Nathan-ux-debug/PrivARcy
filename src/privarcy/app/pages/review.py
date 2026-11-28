@@ -6,9 +6,10 @@ Both are written to the correction log. Decisions do NOT retrain the detector.
 
 from __future__ import annotations
 
-from PyQt5.QtCore import QSize, Qt
+from PyQt5.QtCore import QSize, Qt, QTimer
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import (
+    QSizePolicy,
     QComboBox, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -21,8 +22,7 @@ CLASS_TEXT = {"face": "Face", "id_card": "ID card", "credit_card": "Payment card
 
 class ReviewPage(Page):
     def __init__(self, app) -> None:
-        super().__init__("Review Queue", "Uncertain detections (50–80% confidence) wait here. Confirm to redact them in the output video, "
-                         "or reject false positives.")
+        super().__init__("Review Queue", "A final human check for the moments that need a second look. Confirm to redact, or dismiss a false alarm.")
         self.app = app
         self.items: list[dict] = []
         self.current: dict | None = None
@@ -31,10 +31,14 @@ class ReviewPage(Page):
         self.banner = Banner()
         self.body.addWidget(self.banner)
         top = QHBoxLayout()
+        top.setContentsMargins(2, 0, 2, 4)
+        top.setSpacing(10)
         self.job_filter = QComboBox()
         self.job_filter.setMinimumWidth(220)
+        self.job_filter.setMinimumHeight(40)
+        self.job_filter.setObjectName("ReviewFilter")
         self.job_filter.currentIndexChanged.connect(self._populate)
-        top.addWidget(label("Video", "Muted"))
+        top.addWidget(label("FOOTAGE", "Faint"))
         top.addWidget(self.job_filter)
         top.addStretch()
         self.count_pill = Pill("0 pending", "neutral")
@@ -45,22 +49,27 @@ class ReviewPage(Page):
         cols.setSpacing(18)
         self.list_card = Card("Pending", padding=14)
         self.list = QListWidget()
+        self.list.setObjectName("ReviewList")
         self.list.setIconSize(QSize(64, 48))
-        self.list.setMinimumHeight(420)
+        self.list.setMinimumHeight(540)
+        self.list.setSpacing(6)
         self.list.currentRowChanged.connect(self._select)
         self.list_card.add(self.list)
         self.empty = EmptyState("review", "Nothing to review", "When a video produces detections between 50% and 80% confidence, they appear here.")
         self.list_card.add(self.empty)
-        cols.addWidget(self.list_card, 4)
+        cols.addWidget(self.list_card, 4, Qt.AlignTop)
 
         self.detail = Card("Detection", padding=18)
         self.crop = ImageLabel("Select an item")
         self.crop.setMinimumHeight(260)
-        self.crop.setStyleSheet("background: #0B0C0F; border-radius: 8px; color: #8C93A0;")
+        self.crop.setObjectName("ReviewCrop")
         self.detail.add(self.crop, 1)
-        self.fields = QVBoxLayout()
+        self.fields_host = QWidget()                               # a real widget so the layout always reserves its height
+        self.fields_host.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.fields = QVBoxLayout(self.fields_host)
+        self.fields.setContentsMargins(0, 0, 0, 0)
         self.fields.setSpacing(4)
-        self.detail.add(self.fields)
+        self.detail.add(self.fields_host)
         self.note = QLineEdit()
         self.note.setPlaceholderText("Optional note for the correction log")
         self.detail.add(self.note)
@@ -73,10 +82,10 @@ class ReviewPage(Page):
         row.addStretch()
         row.addWidget(self.skip_btn)
         self.detail.add(row)
-        self.detail.add(label("Decisions are saved to the correction log. They do not retrain the model; see Correction Log for "
-                              "evidence-based rule proposals.", "Faint", wrap=True))
-        cols.addWidget(self.detail, 6)
+        self.detail.add(label("Your decision is saved to the correction log. It guides future review without retraining the detector.", "Faint", wrap=True))
+        cols.addWidget(self.detail, 6, Qt.AlignTop)
         self.body.addLayout(cols)
+        self.body.addStretch()
         self._set_actions(False)
 
     # ----------------------------------------------------------------- data
@@ -124,14 +133,17 @@ class ReviewPage(Page):
 
     def _row_widget(self, it: dict) -> QWidget:
         w = QWidget()
+        w.setObjectName("ReviewItem")
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(8, 7, 8, 7)
+        lay.setContentsMargins(10, 9, 10, 9)
+        lay.setSpacing(12)
         thumb = QLabel_pixmap(it.get("image_path"))
         lay.addWidget(thumb)
         col = QVBoxLayout()
-        col.setSpacing(1)
-        col.addWidget(label(CLASS_TEXT.get(it["label"], it["label"]), ""))
-        col.addWidget(label(f"Frame {it['frame']}  ·  {it['time']}", "Faint"))
+        col.setSpacing(4)
+        title = label(CLASS_TEXT.get(it["label"], it["label"]), "SectionTitle")
+        col.addWidget(title)
+        col.addWidget(label(f"FRAME {it['frame']}  ·  {it['time']}", "Faint"))
         lay.addLayout(col, 1)
         lay.addWidget(Pill(f"{it['confidence']:.0%}", "warn"))
         return w
@@ -169,8 +181,16 @@ class ReviewPage(Page):
             r.addWidget(label(v), 1)
             holder = QWidget()
             holder.setLayout(r)
+            holder.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)      # rows keep their height (never squashed)
+            holder.setFixedHeight(max(26, r.sizeHint().height() + 4))
             self.fields.addWidget(holder)
         self._set_actions(True)
+        QTimer.singleShot(0, self._fit_detail)
+
+    def _fit_detail(self) -> None:
+        """The detail card must never be shorter than its content (the rows are added after the first layout pass)."""
+        self.detail.setMinimumHeight(0)
+        self.detail.setMinimumHeight(self.detail.minimumSizeHint().height())
 
     def _set_actions(self, on: bool) -> None:
         for b in (self.confirm_btn, self.reject_btn, self.skip_btn, self.note):

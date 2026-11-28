@@ -122,6 +122,49 @@ def _draw(name, p: QPainter):
     elif name == "region":
         pen = p.pen(); pen.setStyle(Qt.DashLine); p.setPen(pen)
         p.drawRoundedRect(QRectF(4, 5, 16, 14), 1.5, 1.5)
+    elif name == "expand":
+        for a, b, c in (((4, 9), (4, 4), (9, 4)), ((15, 4), (20, 4), (20, 9)), ((20, 15), (20, 20), (15, 20)), ((9, 20), (4, 20), (4, 15))):
+            _p(p, [a, b, c])
+    elif name == "shrink":
+        for a, b, c in (((9, 4), (9, 9), (4, 9)), ((20, 9), (15, 9), (15, 4)), ((15, 20), (15, 15), (20, 15)), ((4, 15), (9, 15), (9, 20))):
+            _p(p, [a, b, c])
+    elif name == "brush":
+        path = QPainterPath(QPointF(4.5, 19.5))
+        path.cubicTo(4.5, 16.5, 6.5, 15.5, 8.5, 15.5)
+        path.cubicTo(9.5, 17.5, 9.0, 19.5, 6.5, 19.8)
+        path.cubicTo(5.5, 19.9, 5.0, 19.8, 4.5, 19.5)
+        p.drawPath(path)
+        _p(p, [(9.2, 14.8), (18.5, 5.5)])
+        _p(p, [(12, 17.2), (20.5, 8.2)])
+        _p(p, [(18.5, 5.5), (20.5, 8.2)])
+    elif name == "lasso":
+        path = QPainterPath(QPointF(12, 5))
+        path.cubicTo(18, 5, 21, 8, 19, 11.5)
+        path.cubicTo(17, 15, 9, 16, 6, 13)
+        path.cubicTo(3.5, 10, 7, 5, 12, 5)
+        p.drawPath(path)
+        path2 = QPainterPath(QPointF(8.5, 15.4))
+        path2.cubicTo(8, 17.5, 9.5, 19, 11.5, 20)
+        p.drawPath(path2)
+        p.drawEllipse(QPointF(8.6, 15.1), 1.1, 1.1)
+    elif name == "rect":
+        p.drawRoundedRect(QRectF(4, 6, 16, 12), 2, 2)
+    elif name == "circle":
+        p.drawEllipse(QPointF(12, 12), 8, 6.5)
+    elif name == "undo":
+        _p(p, [(9, 7), (4.5, 11.5), (9, 16)])
+        path = QPainterPath(QPointF(4.5, 11.5))
+        path.lineTo(14, 11.5)
+        path.cubicTo(18.5, 11.5, 20, 14, 20, 16.5)
+        path.cubicTo(20, 18.5, 18.5, 20, 16, 20)
+        p.drawPath(path)
+    elif name == "pause":
+        p.drawRoundedRect(QRectF(7, 5.5, 3.4, 13), 1.2, 1.2)
+        p.drawRoundedRect(QRectF(13.6, 5.5, 3.4, 13), 1.2, 1.2)
+    elif name == "step-back":
+        _p(p, [(15.5, 6), (8.5, 12), (15.5, 18)])
+    elif name == "step-forward":
+        _p(p, [(8.5, 6), (15.5, 12), (8.5, 18)])
     elif name == "sparkle":
         _p(p, [(12, 3.5), (13.8, 10.2), (20.5, 12), (13.8, 13.8), (12, 20.5), (10.2, 13.8), (3.5, 12), (10.2, 10.2)], True)
     else:

@@ -278,14 +278,18 @@ def test_pairing_http_https_and_webrtc_frame_delivery():
             response = await asyncio.to_thread(urllib.request.urlopen, service.qr_url, timeout=5)
             page = response.read().decode("utf-8")
             assert "Install a certificate" in page
-            assert "QR-code certificate fingerprint" in page
-            assert "verify its SHA-256 fingerprint" in page
+            assert "PrivARcy Companion" in page
+            assert "no certificate installation" in page
+            assert "Set up browser camera" in page
+            assert "I checked the fingerprint and choose to trust this certificate." in page
             assert service.secure_url in page
             base_url = f"http://{service.address}:{service.http_port}"
             script = await asyncio.to_thread(
                 urllib.request.urlopen, f"{base_url}/phone_pairing.js", timeout=5
             )
-            assert "getUserMedia" in script.read().decode("utf-8")
+            script_text = script.read().decode("utf-8")
+            assert "getUserMedia" in script_text
+            assert "verifiedUrl.searchParams.set(\"verified\", \"1\")" in script_text
             styles = await asyncio.to_thread(
                 urllib.request.urlopen, f"{base_url}/phone_pairing.css", timeout=5
             )
@@ -304,8 +308,14 @@ def test_pairing_http_https_and_webrtc_frame_delivery():
             )
 
             trusted_context = ssl.create_default_context(cadata=service._ca_pem.decode("ascii"))
+            secure_pair_url = (
+                service.secure_url
+                + "?ca_sha256="
+                + service.fingerprint.replace(":", "").lower()
+                + "&verified=1"
+            )
             secure_response = await asyncio.to_thread(
-                urllib.request.urlopen, service.secure_url, timeout=5, context=trusted_context
+                urllib.request.urlopen, secure_pair_url, timeout=5, context=trusted_context
             )
             assert "start camera" in secure_response.read().decode("utf-8").lower()
 

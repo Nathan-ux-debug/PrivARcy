@@ -1,11 +1,9 @@
-"""Text localisation: find WHERE text lines are inside a region.
+"""Text localisation: find text-line boxes in a frame or crop.
 
 TrOCR recognises the text of a pre-cropped line; it does not produce text
-boxes. This module supplies the missing step with a dependency-free,
-classical OpenCV method (morphological gradient -> horizontal closing ->
-connected components -> geometric filters -> line merge). It is fast enough
-to run on every frame inside a YOLO region and works best on printed or
-rendered text with reasonable contrast.
+boxes. PaddleOCR supplies the primary detector when installed. A dependency-
+free OpenCV line detector is used when PaddleOCR cannot initialize; it is less
+reliable for handwriting and low-contrast text.
 
 Optionally a DB text-detection ONNX model can be supplied
 (``model_path=...``, via ``cv2.dnn_TextDetectionModel_DB``); if it cannot be
@@ -20,8 +18,11 @@ coordinates: each box found inside the crop is shifted by the crop's offset.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 from dataclasses import dataclass
+from importlib import import_module
+from platform import python_version_tuple
 from typing import List, Optional, Tuple
 
 import cv2
@@ -36,6 +37,8 @@ Box = Tuple[int, int, int, int]
 class TextRegion:
     bbox: Box            # x1, y1, x2, y2 in ORIGINAL frame coordinates
     score: float         # 0..1 geometric/ink-density plausibility (NOT an OCR confidence)
+    recognized_text: Optional[str] = None
+    recognition_confidence: Optional[float] = None
 
 
 class TextLocalizer:
@@ -47,6 +50,7 @@ class TextLocalizer:
         min_density: float = 0.18,
         working_width: int = 960,
         model_path: Optional[str] = None,
+        use_paddle: bool = True,
     ) -> None:
         self.min_height = min_height
         self.max_height_ratio = max_height_ratio
@@ -54,6 +58,10 @@ class TextLocalizer:
         self.min_density = min_density
         self.working_width = working_width
         self._dnn = None
+        self._use_paddle = use_paddle
+        self._paddle = None
+        self._paddle_attempted = False
+        self._paddle_error: Optional[str] = None
         if model_path:
             try:
                 self._dnn = cv2.dnn_TextDetectionModel_DB(str(model_path))
@@ -67,11 +75,155 @@ class TextLocalizer:
     def locate(self, image: np.ndarray, offset: Tuple[int, int] = (0, 0)) -> List[TextRegion]:
         if image is None or image.size == 0:
             return []
+        if self._use_paddle:
+            regions = self._locate_paddle(image, offset)
+            if regions is not None:
+                return regions
         if self._dnn is not None:
             regions = self._locate_dnn(image, offset)
             if regions is not None:
                 return regions
         return self._locate_classical(image, offset)
+
+    @property
+    def detector_status(self) -> dict:
+        if self._paddle is not None:
+            return {
+                "backend": "PaddleOCR", "state": "active", "available": True,
+                "paddle_available": True, "reason": "",
+            }
+        if self._paddle_error:
+            return {
+                "backend": "OpenCV fallback", "state": "fallback", "available": True,
+                "paddle_available": False, "reason": self._paddle_error,
+            }
+        if not self._use_paddle:
+            return {
+                "backend": "OpenCV fallback", "state": "fallback", "available": True,
+                "paddle_available": False, "reason": "PaddleOCR text detection is disabled.",
+            }
+        if self._paddle_attempted:
+            return {
+                "backend": "OpenCV fallback", "state": "fallback", "available": True,
+                "paddle_available": False, "reason": "PaddleOCR initialization did not complete.",
+            }
+
+        missing = []
+        for module in ("paddle", "paddleocr", "torch"):
+            try:
+                if importlib.util.find_spec(module) is None:
+                    missing.append(module)
+            except (ImportError, ValueError):
+                missing.append(module)
+        if missing:
+            reason = "Missing runtime package(s): " + ", ".join(missing)
+            return {
+                "backend": "OpenCV fallback", "state": "fallback", "available": True,
+                "paddle_available": False, "reason": reason,
+            }
+        return {
+            "backend": "PaddleOCR", "state": "not_initialized", "available": None,
+            "paddle_available": True, "reason": "Initializes on first image.",
+        }
+
+    def _load_paddle(self) -> None:
+        if self._paddle_attempted:
+            return
+        self._paddle_attempted = True
+        if tuple(map(int, python_version_tuple()[:2])) >= (3, 13):
+            self._paddle_error = "PaddleOCR 2.x is not supported on Python 3.13; using the OpenCV fallback."
+            return
+        missing = [module for module in ("paddle", "paddleocr") if importlib.util.find_spec(module) is None]
+        if missing:
+            self._paddle_error = "Missing runtime package(s): " + ", ".join(missing)
+            return
+        try:
+            import_module("torch")
+            paddle = import_module("paddle")
+            PaddleOCR = import_module("paddleocr").PaddleOCR
+
+            use_gpu = bool(paddle.is_compiled_with_cuda() and paddle.device.cuda.device_count() > 0)
+            options = {"lang": "en", "use_angle_cls": False, "show_log": False, "use_gpu": use_gpu}
+            try:
+                self._paddle = PaddleOCR(**options)
+            except Exception:
+                if not use_gpu:
+                    raise
+                options["use_gpu"] = False
+                self._paddle = PaddleOCR(**options)
+                logger.warning("PaddleOCR GPU initialization failed; using its CPU backend.")
+        except Exception as exc:
+            self._paddle_error = str(exc)
+            logger.warning("PaddleOCR unavailable (%s); using OpenCV text localization.", exc)
+
+    def _locate_paddle(self, image: np.ndarray, offset: Tuple[int, int]) -> Optional[List[TextRegion]]:
+        self._load_paddle()
+        if self._paddle is None:
+            return None
+        try:
+            pages = self._paddle.ocr(image, det=True, rec=True, cls=False)
+        except Exception as exc:
+            self._paddle_error = str(exc)
+            logger.warning("PaddleOCR text detection failed (%s); using OpenCV text localization.", exc)
+            self._paddle = None
+            return None
+
+        height, width = image.shape[:2]
+        regions: List[TextRegion] = []
+        for polygon, recognized_text, recognition_confidence in self._paddle_lines(pages):
+            x1, y1 = np.min(polygon, axis=0)
+            x2, y2 = np.max(polygon, axis=0)
+            box = (
+                max(0, int(np.floor(x1))) + offset[0],
+                max(0, int(np.floor(y1))) + offset[1],
+                min(width, int(np.ceil(x2))) + offset[0],
+                min(height, int(np.ceil(y2))) + offset[1],
+            )
+            if box[2] > box[0] and box[3] > box[1]:
+                regions.append(TextRegion(box, 1.0, recognized_text, recognition_confidence))
+        regions.sort(key=lambda region: (region.bbox[1], region.bbox[0]))
+        return regions
+
+    @staticmethod
+    def _paddle_lines(pages) -> List[Tuple[np.ndarray, Optional[str], Optional[float]]]:
+        if pages is None:
+            return []
+        page = pages
+        if isinstance(pages, (list, tuple)) and len(pages) == 1:
+            page = pages[0]
+        if isinstance(page, np.ndarray) and page.ndim == 3:
+            candidates = list(page)
+        elif isinstance(page, (list, tuple)):
+            candidates = list(page)
+        else:
+            candidates = [page]
+
+        lines = []
+        for candidate in candidates:
+            points_candidate = candidate
+            text = None
+            confidence = None
+            if (
+                isinstance(candidate, (list, tuple))
+                and len(candidate) >= 2
+                and isinstance(candidate[1], (list, tuple))
+                and len(candidate[1]) >= 2
+                and isinstance(candidate[1][0], str)
+            ):
+                points_candidate = candidate[0]
+                text = candidate[1][0]
+                confidence = float(candidate[1][1])
+
+            points = np.asarray(points_candidate)
+            if points.ndim == 3 and points.shape[0] == 1:
+                points = points[0]
+            if points.ndim == 2 and points.shape[-1] == 2 and points.shape[0] >= 4:
+                lines.append((points.astype(float), text, confidence))
+        return lines
+
+    @staticmethod
+    def _paddle_polygons(pages) -> List[np.ndarray]:
+        return [points for points, _, _ in TextLocalizer._paddle_lines(pages)]
 
     # ------------------------------------------------------------------
     def _locate_dnn(self, image, offset):  # pragma: no cover - optional path

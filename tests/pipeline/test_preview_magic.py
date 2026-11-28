@@ -1,11 +1,10 @@
-"""Instant preview (no second inference) and Magic Blur shape/tracking."""
+"""Instant preview (no second inference) and manual region preview."""
 import cv2
 import numpy as np
 
 from privarcy.faces import FaceBook, FaceMode, FacePolicy
 from privarcy.pipeline.config import PipelineConfig
-from privarcy.pipeline.magic import MagicTracker, colour_signature, object_mask
-from privarcy.pipeline.plan import EditPlan, ManualRegion, MagicTarget
+from privarcy.pipeline.plan import EditPlan, ManualRegion
 from privarcy.pipeline.preview import PreviewEngine
 from tests.support.fakes import ColorEmbedder, FakeYolo, face_frame, gradient_frame
 
@@ -70,57 +69,10 @@ def test_object_at_prefers_the_smallest_box():
     assert a.object_at(40, 40).name == "face" and a.object_at(250, 200).name == "screen" and a.object_at(5, 235) is None
 
 
-def test_manual_region_and_magic_target_appear_in_preview():
+def test_manual_region_appears_in_preview():
     pv, *_ = make([[("screen", 0.95, SCREEN)]])
     frame = gradient_frame()
     analysis = pv.analyze(frame, 0)
-    target = pv.magic_target_at(analysis, 250, 150)
-    assert target is not None and target.name == "screen" and target.signature is not None
-    plan = EditPlan(manual=[ManualRegion(0.05, 0.6, 0.3, 0.9)], magic=[target])
-    pv.config.enabled_classes.discard("screen")                         # magic works even if the class chip is off
+    plan = EditPlan(manual=[ManualRegion(0.05, 0.6, 0.3, 0.9)])
     r = pv.render(analysis, plan)
     assert solid_changed(frame, r.image, (205, 125, 295, 195)) and solid_changed(frame, r.image, (20, 150, 90, 210))
-    assert {o.kind for o in r.overlays} >= {"magic", "region"}
-
-
-def test_magic_click_on_empty_space_gives_no_target():
-    pv, *_ = make([[("screen", 0.95, SCREEN)]])
-    assert pv.magic_target_at(pv.analyze(gradient_frame(), 0), 10, 10) is None
-
-
-# ----------------------------------------------------------------------------- shape + tracking
-def blob_frame(center, color=(30, 40, 220), size=(320, 240), radius=(35, 25)):
-    f = np.full((size[1], size[0], 3), 90, np.uint8)
-    cv2.ellipse(f, center, radius, 0, 0, 360, color, -1)
-    return f
-
-
-def test_object_mask_follows_the_shape_not_the_whole_box():
-    f = blob_frame((160, 120))
-    mask = object_mask(f, (115, 85, 205, 155))
-    inside = mask[120, 160] > 0
-    corner = mask[88, 118] > 0                                      # corner of the box, outside the ellipse
-    box_area = 90 * 70
-    assert inside and not corner and 0.35 * box_area < (mask > 0).sum() < 0.8 * box_area
-
-
-def test_tracker_follows_same_looking_object_and_ignores_a_different_one():
-    f0 = blob_frame((100, 120))
-    box0 = (55, 90, 150, 150)
-    target = MagicTarget("screen", box0, colour_signature(f0, box0), "screen")
-    tracker = MagicTracker([target])
-    f1 = blob_frame((200, 120))
-    f1_other = f1.copy(); cv2.ellipse(f1_other, (60, 200), (20, 15), 0, 0, 360, (200, 200, 30), -1)
-    dets = [{"name": "screen", "box": (155, 90, 250, 150)}, {"name": "screen", "box": (40, 185, 80, 215)},
-            {"name": "face", "box": (155, 90, 250, 150)}]
-    masks = tracker.update(f1_other, dets, 1)
-    assert len(masks) == 1 and masks[0][120, 200] > 0 and masks[0][200, 60] == 0
-
-
-def test_tracker_drops_target_after_it_is_gone_for_too_long():
-    f0 = blob_frame((100, 120)); box0 = (55, 90, 150, 150)
-    tracker = MagicTracker([MagicTarget("screen", box0, colour_signature(f0, box0))], max_gap=2)
-    assert len(tracker.update(f0, [{"name": "screen", "box": box0}], 1)) == 1
-    for run in range(2, 6):
-        masks = tracker.update(f0, [], run)
-    assert masks == []

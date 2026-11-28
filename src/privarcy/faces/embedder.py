@@ -1,9 +1,8 @@
 """Face embedding.
 
 Turns a cropped face image into a fixed-length feature vector so two
-faces can be compared numerically. Uses OpenCV's built-in HOG (Histogram
-of Oriented Gradients) descriptor — no extra dependency or model
-download, unlike a deep embedding network (FaceNet/ArcFace).
+faces can be compared numerically. Uses a fixed HOG (Histogram of Oriented
+Gradients) implementation so embeddings stay consistent across OpenCV versions.
 
 Trade-off, stated plainly: HOG captures edge/gradient structure, not a
 learned notion of "identity" the way a deep face-recognition network
@@ -25,15 +24,10 @@ logger = logging.getLogger(__name__)
 # Fixed size every face crop is resized to before computing HOG features,
 # so all embeddings are the same length and directly comparable.
 _FACE_SIZE = (96, 96)
-_HOG = (
-    cv2.HOGDescriptor(_winSize=_FACE_SIZE, _blockSize=(16, 16), _blockStride=(8, 8), _cellSize=(8, 8), _nbins=9)
-    if hasattr(cv2, "HOGDescriptor")
-    else None
-)
 
 
 def _numpy_hog(image: np.ndarray) -> np.ndarray:
-    """Compute the same fixed-size HOG feature when OpenCV 5 omits HOGDescriptor."""
+    """Compute the fixed-size HOG feature independently of OpenCV's HOG API."""
     gradient_x = cv2.Sobel(image, cv2.CV_64F, 1, 0, ksize=1)
     gradient_y = cv2.Sobel(image, cv2.CV_64F, 0, 1, ksize=1)
     magnitude = np.hypot(gradient_x, gradient_y)
@@ -66,6 +60,8 @@ def _numpy_hog(image: np.ndarray) -> np.ndarray:
 class FaceEmbedder:
     """Computes a HOG-based embedding vector for a cropped face image."""
 
+    name = "HOG (fallback)"
+
     def embed(self, face_crop: np.ndarray) -> np.ndarray:
         """Return a 1-D, L2-normalized feature vector for one face crop.
 
@@ -86,11 +82,8 @@ class FaceEmbedder:
         # between the enrollment photo and a later live frame.
         equalized = cv2.equalizeHist(resized)
 
-        vector = (
-            _HOG.compute(equalized).flatten().astype(np.float64)
-            if _HOG is not None
-            else _numpy_hog(equalized)
-        )
+        # OpenCV's native HOG differs from this fallback; mixing them changes face matches by environment.
+        vector = _numpy_hog(equalized)
         norm = np.linalg.norm(vector)
         if norm > 0:
             vector = vector / norm

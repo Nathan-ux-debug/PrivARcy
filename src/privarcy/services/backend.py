@@ -14,14 +14,16 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import cv2
+import numpy as np
 
 from privarcy.capture import CameraSource, ProbeResult, build_phone_url, discover_local_cameras, local_ip_addresses, probe_source
 from privarcy.capture.phone_pairing import PhoneDeviceStore, PhonePairingIdentity, PhonePairingService
 from privarcy.faces import FaceBook, FaceEmbedder, FaceMode, FacePolicy, build_face_detector
 from privarcy.faces.scanner import FaceScan, scan_faces
 from privarcy.ocr.provider import OCRProvider
-from privarcy.paths import data_dir as default_data_dir
+from privarcy.paths import data_dir as default_data_dir, model_path as default_model_path
 from privarcy.pipeline.config import REDACTION_METHODS, PipelineConfig
+from privarcy.pipeline.frame_engine import FrameEngine, FrameOutput
 from privarcy.pipeline.job_runner import JobResult, JobRunner, probe_video
 from privarcy.pipeline.live_session import LiveSession
 from privarcy.pipeline.plan import EditPlan
@@ -47,16 +49,22 @@ class BackendService:
         self._apply_active_rules()
 
         self.correction_db = CorrectionLogDB(self.storage.d4_path)
-        try:
-            from privarcy.faces.deep_embedder import DeepFaceEmbedder
-            self.face_embedder = DeepFaceEmbedder()
-        except Exception as exc:          # missing package / model download failed
-            logger.warning("Deep embedder unavailable (%s); using the HOG baseline.", exc)
         self.face_embedder = FaceEmbedder()
-        self.ocr_provider = OCRProvider(model_name=self.config.ocr_model)
+        self.ocr_provider = OCRProvider()
 
-        self.pipeline = VideoPipeline(model=model, config=self.config, ocr_provider=self.ocr_provider)
-        self.face_detector, self.face_detector_notes = build_face_detector(self.pipeline.model)
+        offline_model_path = default_model_path()
+        realtime_model_path = default_model_path("best1.pt")
+        self.model_paths = {
+            "offline": str(offline_model_path),
+            "realtime": str(realtime_model_path if realtime_model_path.is_file() else offline_model_path),
+        }
+        self._models = {"offline": model, "realtime": model} if model is not None else {}
+        self.pipeline = VideoPipeline(model=model, config=self.config, ocr_provider=self.ocr_provider,
+                                      load_model=model is not None)
+        if model is not None:
+            self.face_detector, self.face_detector_notes = build_face_detector(model)
+        else:
+            self.face_detector, self.face_detector_notes = None, ["The offline model loads when you open a video."]
         self.pipeline.face_detector = self.face_detector
 
         self.job_runner: Optional[JobRunner] = None
@@ -91,10 +99,46 @@ class BackendService:
         self.config.class_auto_redact_confidence = dict(self.rules.active().class_auto_redact_confidence)
 
     def update_settings(self, **values) -> None:
-        if "ocr_model" in values and values["ocr_model"] != self.config.ocr_model:
-            self.ocr_provider = OCRProvider(model_name=values["ocr_model"])
-            self.pipeline.ocr_provider = self.ocr_provider
         self.config.update(**values)
+
+    def configure_models(self, offline: str, realtime: str) -> None:
+        paths = {"offline": str(offline).strip(), "realtime": str(realtime).strip()}
+        for role, path in paths.items():
+            if not path:
+                raise ValueError(f"The {role} model path cannot be empty.")
+            if path != self.model_paths[role]:
+                self._models.pop(role, None)
+                self.model_paths[role] = path
+                if role == "offline":
+                    self.pipeline.model_path = path
+                    self.pipeline.set_model(None)
+                    self.face_detector = None
+                    self.face_detector_notes = ["The offline model loads when you open a video."]
+                    self.pipeline.face_detector = None
+
+    def _get_model(self, role: str):
+        models = getattr(self, "_models", None)
+        if models is None:
+            model = getattr(self.pipeline, "model", None)
+            if model is not None:
+                return model
+            raise RuntimeError("Detection model configuration is unavailable.")
+        model = models.get(role)
+        if model is None:
+            from ultralytics import YOLO
+
+            model_path = self.model_paths[role]
+            logger.info("Loading %s YOLO model: %s", role, model_path)
+            try:
+                model = YOLO(model_path)
+            except Exception as exc:
+                raise RuntimeError(f"Could not load the {role} detection model '{model_path}': {exc}") from exc
+            models[role] = model
+        if role == "offline" and self.pipeline.model is not model:
+            self.pipeline.set_model(model)
+            self.face_detector, self.face_detector_notes = build_face_detector(model)
+            self.pipeline.face_detector = self.face_detector
+        return model
 
     # ------------------------------------------------------------ diagnostics
     def diagnostics(self) -> dict:
@@ -105,20 +149,28 @@ class BackendService:
         except Exception:
             device = "unknown"
         ocr = self.ocr_provider.status()
+        text_detector = self.ocr_provider.localizer.detector_status
         return {
             "detector": {
                 "loaded": self.pipeline.model is not None, "device": device,
                 "classes": names["names"], "class_map_ok": names["ok"], "warnings": names["warnings"],
             },
+            "models": {
+                role: {"path": self.model_paths[role], "loaded": self._models.get(role) is not None}
+                for role in ("offline", "realtime")
+            },
             "ocr": {
                 "available": ocr["available"], "loaded": ocr["loaded"], "model": ocr["model"], "reason": ocr["reason"],
-                "integrated": True, "localizer": "OpenCV morphological text-line localiser",
+                "recognizers": ocr.get("recognizers", {}),
+                "integrated": True,
+                "localizer": text_detector["backend"],
+                "text_detector": text_detector,
             },
             "face_recognition": {
                 "loaded": self.face_detector is not None,
                 "backends": getattr(self.face_detector, "backends", []),
                 "notes": self.face_detector_notes,
-                "embedding": "HOG (baseline, not deep-learning)",
+                "embedding": self.face_embedder.name,
             },
             "redaction": {"methods": list(REDACTION_METHODS), "active": self.config.redaction_method},
             "storage": self.storage.layout(),
@@ -158,12 +210,41 @@ class BackendService:
 
     def run_job(self, video_path: str, on_frame=None, on_detections=None, on_flagged=None, on_redactions=None,
                 plan: Optional[EditPlan] = None, face_policy: Optional[FacePolicy] = None) -> JobResult:
+        self._get_model("offline")
         self.job_runner = JobRunner(self.pipeline, self.storage)
         try:
             return self.job_runner.run(video_path, config=self.config, on_frame=on_frame, on_detections=on_detections,
                                        on_flagged=on_flagged, on_redactions=on_redactions, plan=plan, face_policy=face_policy)
         finally:
             self.job_runner = None
+
+    def process_image(self, image: np.ndarray, source_name: str = "image",
+                      face_policy: Optional[FacePolicy] = None) -> FrameOutput:
+        """Run the same YOLO, OCR, and redaction stages on one offline image."""
+        if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+            raise ValueError("process_image() requires a non-empty image array.")
+        model = self._get_model("offline")
+        engine = FrameEngine(
+            model, self.config.copy(), source_name=source_name,
+            face_policy=face_policy, ocr_provider=self.ocr_provider,
+        )
+        return engine.process(image, frame_number=1, fps=1.0)
+
+    def process_image_file(self, input_path: str | Path, output_path: str | Path,
+                           face_policy: Optional[FacePolicy] = None) -> Path:
+        """Redact one local image and save the result to ``output_path``."""
+        source = Path(input_path)
+        if not source.is_file():
+            raise FileNotFoundError(f"Image file does not exist: {source}")
+        image = cv2.imread(str(source))
+        if image is None:
+            raise ValueError(f"Could not decode image file: {source}")
+        destination = Path(output_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        result = self.process_image(image, source.name, face_policy)
+        if not cv2.imwrite(str(destination), result.frame):
+            raise OSError(f"Could not write redacted image file: {destination}")
+        return destination
 
     def cancel_job(self) -> None:
         if self.job_runner is not None:
@@ -269,6 +350,7 @@ class BackendService:
 
     def scan_faces(self, video_path: str, on_progress=None, stride_seconds: float = 0.5) -> FaceScan:
         """One quick pass that lists the distinct people in a video (for the picker)."""
+        self._get_model("offline")
         if self.face_detector is None:
             raise RuntimeError("No face detector is available: " + "; ".join(self.face_detector_notes or ["unknown reason"]))
         self._scan_cancel = False
@@ -280,6 +362,7 @@ class BackendService:
 
     def create_preview(self, face_policy: Optional[FacePolicy] = None) -> PreviewEngine:
         """Editor preview: analyse a frame once, re-render instantly when options change. Uses the live config object."""
+        self._get_model("offline")
         return PreviewEngine(self.pipeline.model, self.config, face_policy=face_policy)
 
     # ------------------------------------------------------------------ cameras
@@ -303,11 +386,12 @@ class BackendService:
                    capture_factory: Optional[Callable] = None, record: bool = True) -> LiveSession:
         """``source`` is a camera index or a ``CameraSource`` (USB, phone app stream, RTSP/HTTP camera)."""
         self.stop_live()
+        model = self._get_model("realtime")
         path = self.storage.outputs_dir / f"live_{int(time.time())}.mp4" if record else None
         cfg = self.config.copy()
         ocr = self.ocr_provider if cfg.live_ocr_enabled else None
         policy = self.new_face_policy(face_mode, live=True)
-        session = LiveSession(self.pipeline.model, cfg, source, width, height, fps, output_path=path,
+        session = LiveSession(model, cfg, source, width, height, fps, output_path=path,
                               ocr_provider=ocr, face_policy=policy, plan=plan, capture_factory=capture_factory)
         self.live_session = session
         return session

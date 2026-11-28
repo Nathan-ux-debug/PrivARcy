@@ -16,8 +16,7 @@ import numpy as np
 
 from .config import PipelineConfig
 from .frame_engine import FrameEngine
-from .magic import MagicTracker, colour_signature
-from .plan import EditPlan, MagicTarget
+from .plan import EditPlan
 from .redact_ops import redact_mask, redact_region
 
 
@@ -45,7 +44,7 @@ class FrameAnalysis:
 
 @dataclass
 class Overlay:
-    kind: str                         # face | object | review | region | magic
+    kind: str                         # face | object | review | region
     box: Tuple[int, int, int, int]
     label: str
     state: str                        # blurred | visible | review
@@ -76,14 +75,6 @@ class PreviewEngine:
             analysis.objects.append(obj)
         return analysis
 
-    def magic_target_at(self, analysis: FrameAnalysis, x: float, y: float) -> Optional[MagicTarget]:
-        """Turn a click into a Magic Blur target (None when the click is not on something the model detected)."""
-        obj = analysis.object_at(x, y)
-        if obj is None or obj.name == "document":
-            return None
-        label = obj.face_label if obj.name == "face" and obj.face_label else obj.name.replace("_", " ")
-        return MagicTarget(obj.name, obj.box, colour_signature(analysis.frame, obj.box), label)
-
     def render(self, analysis: FrameAnalysis, plan: Optional[EditPlan] = None, seconds: Optional[float] = None) -> RenderResult:
         cfg = self.config
         frame = analysis.frame.copy()
@@ -108,14 +99,6 @@ class PreviewEngine:
                 overlays.append(Overlay("review", box, f"{obj.name.replace('_', ' ')} · needs review", "review"))
 
         if plan is not None:
-            if plan.magic:
-                tracker = MagicTracker(plan.magic)
-                dets = [{"name": o.name, "box": o.box} for o in analysis.objects]
-                if dets:
-                    tracker.update(analysis.frame, dets, 1)
-                masks.extend(tracker.current_masks())
-                for target in plan.magic:
-                    overlays.append(Overlay("magic", tuple(target.box), "Magic · " + (target.label or target.name), "blurred"))
             for region in plan.manual:
                 if seconds is not None and not region.active(seconds):
                     continue
@@ -123,7 +106,9 @@ class PreviewEngine:
                 if x2 <= x1 or y2 <= y1:
                     continue
                 overlays.append(Overlay("region", (x1, y1, x2, y2), region.label, "blurred"))
-                if region.shape == "ellipse":
+                if region.freehand:
+                    masks.append(region.mask(w, h))
+                elif region.shape == "ellipse":
                     m = np.zeros((h, w), np.uint8)
                     cv2.ellipse(m, ((x1 + x2) // 2, (y1 + y2) // 2), ((x2 - x1) // 2, (y2 - y1) // 2), 0, 0, 360, 255, -1)
                     masks.append(m)

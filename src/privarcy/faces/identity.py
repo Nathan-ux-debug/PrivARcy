@@ -107,10 +107,26 @@ class FaceBook:
     def _update(self, ident: FaceIdentity, embedding: np.ndarray, crop: np.ndarray, frame_number: int) -> None:
         ident.sightings += 1
         ident.last_frame = max(ident.last_frame, frame_number)
-        if len(ident.exemplars) < self.max_exemplars:
+        if not ident.exemplars:
             ident.exemplars.append(embedding)
-        elif ident.sightings % 5 == 0:                       # refresh slowly so appearance can drift (angle, light)
-            ident.exemplars[ident.sightings % self.max_exemplars] = embedding
+        else:
+            similarities = [_cosine(embedding, exemplar) for exemplar in ident.exemplars]
+            if max(similarities) < 0.98:
+                if len(ident.exemplars) < self.max_exemplars:
+                    ident.exemplars.append(embedding)
+                elif len(ident.exemplars) > 1:
+                    # Keep varied poses; replace one member of the most redundant exemplar pair.
+                    closest_pair = max(
+                        (
+                            (_cosine(ident.exemplars[i], ident.exemplars[j]), i)
+                            for i in range(len(ident.exemplars))
+                            for j in range(i + 1, len(ident.exemplars))
+                        ),
+                        key=lambda pair: pair[0],
+                    )
+                    ident.exemplars[closest_pair[1]] = embedding
+                else:
+                    ident.exemplars[0] = embedding
         area = int(crop.shape[0] * crop.shape[1])
         if area > ident.thumb_area and crop.size:
             ident.thumb_area = area

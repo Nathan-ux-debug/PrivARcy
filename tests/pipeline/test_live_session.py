@@ -2,7 +2,12 @@
 privacy and error handling logic only - NOT real webcam behaviour or real FPS."""
 import time
 
+import cv2
+import numpy as np
+
 from privarcy.capture.sources import CameraSource
+from privarcy.ocr.localizer import TextLocalizer
+from privarcy.ocr.models import OCRResult
 from privarcy.pipeline.config import PipelineConfig
 from privarcy.pipeline.live_session import LiveSession
 from tests.support.fakes import FakeYolo, gradient_frame
@@ -99,3 +104,42 @@ def test_detection_interval_holds_boxes_between_runs():
     assert wait(lambda: s.stats["frames"] >= 3)
     f = s.latest_frame(); s.stop()
     assert (f[55:115, 55:115] == 0).all()
+
+
+def test_live_camera_uses_ocr_without_publishing_sensitive_text():
+    class TextCap(FakeCap):
+        def read(self):
+            self.n += 1
+            frame = np.full((240, 320, 3), 245, np.uint8)
+            cv2.putText(frame, "Account Number: 12345678", (10, 120),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (20, 20, 20), 2, cv2.LINE_AA)
+            time.sleep(0.002)
+            return True, frame
+
+    class SensitiveOCR:
+        def read_region(self, frame, bbox, frame_id=None, source_class=None):
+            return OCRResult(
+                text="Account Number: 12345678", confidence=0.4, bbox=bbox,
+                frame_id=frame_id, source_class=source_class,
+            )
+
+    class Provider:
+        def get(self):
+            return SensitiveOCR()
+
+        def status(self):
+            return {"available": True, "loaded": True, "model": "mock", "reason": ""}
+
+    config = PipelineConfig(redaction_method="Solid Mask", box_padding={}, ocr_enabled=True, live_ocr_enabled=True)
+    provider = Provider()
+    provider.localizer = TextLocalizer(use_paddle=False)
+    session = LiveSession(
+        FakeYolo([[]] * 1000), config, 0, 320, 240, 30,
+        ocr_provider=provider, capture_factory=lambda _index: TextCap(),
+    )
+    try:
+        assert wait(lambda: session.stats["frames"] > 2 and session.latest_frame() is not None)
+        output = session.latest_frame()
+        assert output[108:123, 12:220].mean() < 15
+    finally:
+        session.stop()

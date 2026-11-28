@@ -1,10 +1,14 @@
-# Python
+# ==========================================
+# PYTHON
+# ==========================================
 __pycache__/
 *.py[cod]
 *.egg-info/
-.venv*/
 .venv/
+.venv*/
 venv/
+env/
+ENV/
 build/
 dist/
 .pytest_cache/
@@ -13,31 +17,49 @@ dist/
 htmlcov/
 .ruff_cache/
 
-# Local secrets and credentials
+# ==========================================
+# SECRETS AND CREDENTIALS
+# ==========================================
 .env
 .env.*
 !.env.example
 *.key
+*.pem
 *.p12
 *.pfx
 *.dpapi
 *.keystore
 *.jks
 
-# Runtime data (created by the app): videos, outputs, databases, job manifests
+# ==========================================
+# DATA AND RUNTIME FILES
+# ==========================================
 /data/*
 !/data/.gitkeep
+/output/
+/outputs/
+*.db
+*.sqlite
+*.sqlite3
+*.log
 
-# Model weights are large: keep them out of git, or track with Git LFS (see models/README.md)
+# ==========================================
+# MODEL WEIGHTS
+# ==========================================
 /models/*.pt
 /models/*.onnx
 
-# Generated outputs and logs
-/output/
-/outputs/
-*.log
+# ==========================================
+# TEMPORARY FILES
+# ==========================================
+*.tmp
+*.temp
+*.bak
+*.part
 
-# Editors / OS
+# ==========================================
+# EDITORS AND OPERATING SYSTEM
+# ==========================================
 .vscode/
 .idea/
 .DS_Store

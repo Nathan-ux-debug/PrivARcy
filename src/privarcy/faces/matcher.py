@@ -24,7 +24,7 @@ class FaceMatcher:
                                 against your own enrollment photos.
     """
 
-    def __init__(self, similarity_threshold: float = 0.75) -> None:
+    def __init__(self, similarity_threshold: float = 0.90) -> None:
         if not (-1.0 <= similarity_threshold <= 1.0):
             raise FacePrivacyError(f"similarity_threshold must be within [-1,1], got {similarity_threshold}")
         self.similarity_threshold = similarity_threshold

@@ -15,8 +15,8 @@ which differs from the five-class order in the project brief
 (id_card, credit_card, screen, face, license_plate). The pipeline therefore
 NEVER relies on numeric class ids: it always resolves the class NAME from the
 loaded model, and ``verify_class_map`` reports any mismatch. ``document`` is
-not redacted as a whole region; it is only used as a *candidate region for
-OCR text localisation*.
+not redacted as a whole region; OCR text localization runs independently
+across the full frame.
 """
 
 from __future__ import annotations
@@ -30,8 +30,6 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 # ----------------------------------------------------------------------------
 INTENDED_CLASSES: Tuple[str, ...] = ("id_card", "credit_card", "screen", "face", "license_plate")
 SENSITIVE_CLASSES: Set[str] = set(INTENDED_CLASSES)
-# Regions in which text is localised and read (never redacted wholesale as 'document').
-OCR_CONTEXT_CLASSES: Set[str] = {"document", "id_card", "credit_card", "screen"}
 LEGACY_IGNORED_CLASSES: Set[str] = {"document"}
 
 # ----------------------------------------------------------------------------
@@ -138,7 +136,6 @@ class PipelineConfig:
 
     # --- OCR / sensitive text ---------------------------------------------
     ocr_enabled: bool = True
-    ocr_model: str = "microsoft/trocr-base-stage1"
     ocr_max_new_lines_per_frame: int = 4
     ocr_min_line_height: int = 8
     # 'redact_all' : any detected screen is redacted (conservative default)

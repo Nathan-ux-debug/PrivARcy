@@ -14,8 +14,11 @@ Public API:
 
 from .exceptions import OCRError
 from .models import OCRResult
-from .engine import TrOCREngine
+from .engine import HANDWRITTEN_MODEL, PRINTED_MODEL, TrOCREngine, TrOCRPairEngine
 
-__all__ = ["TrOCREngine", "OCRResult", "OCRError"]
+__all__ = [
+    "TrOCREngine", "TrOCRPairEngine", "OCRResult", "OCRError",
+    "PRINTED_MODEL", "HANDWRITTEN_MODEL",
+]
 
 __version__ = "1.0.0"

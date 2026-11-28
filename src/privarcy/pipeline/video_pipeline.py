@@ -52,6 +52,7 @@ class VideoPipeline:
         model=None,
         config: PipelineConfig | None = None,
         ocr_provider=None,
+        load_model=True,
     ):
         self.model_path = str(model_path)
         self.face_policy = face_policy
@@ -70,14 +71,18 @@ class VideoPipeline:
         self._cancel_requested = False
         self.engine = None
 
-        if model is None:
+        if model is None and load_model:
             from ultralytics import YOLO
 
             logger.info("Loading YOLO model: %s", self.model_path)
             model = YOLO(self.model_path)
-        self.model = model
+        self.set_model(model)
 
-        self.class_map = verify_class_map(model_class_names(self.model))
+    def set_model(self, model) -> None:
+        self.model = model
+        self.class_map = verify_class_map(model_class_names(model))
+        if model is None:
+            return
         for warning in self.class_map["warnings"]:
             logger.warning("Class map: %s", warning)
         logger.info("Model classes: %s", self.class_map["names"])
@@ -94,7 +99,7 @@ class VideoPipeline:
         self,
         input_path,
         output_path,
-        redaction_method="Blur",
+        redaction_method=None,
         enabled_classes=None,
         low_threshold=0.50,
         start_frame=0,
@@ -163,6 +168,7 @@ class VideoPipeline:
         engine = FrameEngine(
             self.model, cfg, source_name=input_path.name, face_policy=face_policy or self.face_policy, plan=plan,
             ocr_provider=self.ocr_provider, review_dir=review_dir,
+            max_new_ocr_lines_per_frame=cfg.ocr_max_new_lines_per_frame,
         )
         self.engine = engine
 
@@ -205,6 +211,10 @@ class VideoPipeline:
                     flagged_callback(engine.total_flagged)
                 if redaction_callback:
                     redaction_callback(engine.total_redactions)
+        except Exception:
+            self._log_ocr_summary(input_path.name, engine.summary()["ocr"], "failed")
+            logger.exception("Video processing failed for %s", input_path.name)
+            raise
         finally:
             capture.release()
             writer.release()
@@ -233,7 +243,27 @@ class VideoPipeline:
             "Finished %s: %d frames, %d detections, %d redactions, %.1fs, cancelled=%s",
             input_path.name, frame_number, engine.total_detections, engine.total_redactions, processing_time, cancelled,
         )
+        self._log_ocr_summary(input_path.name, summary["ocr"], "cancelled" if cancelled else "completed")
         return result
+
+    @staticmethod
+    def _log_ocr_summary(video_name: str, ocr: dict, outcome: str) -> None:
+        detector = ocr.get("text_detector", {})
+        logger.info(
+            "OCR %s for %s: detector=%s/%s frames_sent_to_ocr=%d lines_found=%d "
+            "lines_attempted=%d lines_read=%d pii_matches=%d text_redactions=%d errors=%d",
+            outcome,
+            video_name,
+            detector.get("backend", "unknown"),
+            detector.get("state", "unknown"),
+            ocr.get("frames_sent_to_ocr", 0),
+            ocr.get("lines_found", 0),
+            ocr.get("lines_attempted", 0),
+            ocr.get("lines_read", 0),
+            ocr.get("pii_matches", 0),
+            ocr.get("text_redactions", 0),
+            ocr.get("errors", 0),
+        )
 
     # ------------------------------------------------------------------
     # Backwards-compatible helpers

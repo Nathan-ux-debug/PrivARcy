@@ -42,6 +42,7 @@ class PairingClient {
   RTCPeerConnection? _peer;
   StreamSubscription<dynamic>? _socketSubscription;
   Completer<Map<String, dynamic>>? _responseCompleter;
+  Completer<void>? _firstVideoFrame;
   String? _expectedResponse;
   bool _stopped = false;
   bool _connected = false;
@@ -109,6 +110,11 @@ class PairingClient {
             'The secure connection to PrivARcy was interrupted.',
           ),
         );
+        _failFirstVideoFrame(
+          const SocketException(
+            'The video connection to PrivARcy was interrupted.',
+          ),
+        );
         if (!_stopped) {
           _connected = false;
           onStatus('Connection lost. Reconnect to your paired PC.');
@@ -119,6 +125,9 @@ class PairingClient {
           _connected = false;
           _failResponse(
             const SocketException('PrivARcy closed the phone connection.'),
+          );
+          _failFirstVideoFrame(
+            const SocketException('PrivARcy closed the video connection.'),
           );
           onStatus('Connection lost. Reconnect to your paired PC.');
         }
@@ -226,6 +235,9 @@ class PairingClient {
       throw StateError('The phone camera stream is already active.');
     }
 
+    final firstVideoFrame = Completer<void>();
+    unawaited(firstVideoFrame.future.catchError((Object _) {}));
+    _firstVideoFrame = firstVideoFrame;
     onStatus('Starting encrypted video connection…');
     _peer = await createPeerConnection({
       'iceServers': <Map<String, String>>[],
@@ -246,13 +258,19 @@ class PairingClient {
     };
     _peer!.onConnectionState = (state) {
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
-        onStatus('Connected to PrivARcy. Redaction is running on the PC.');
+        onStatus(
+          'Video link connected. Waiting for the first frame at PrivARcy…',
+        );
       } else if (state ==
           RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
         onStatus(
           'Connection interrupted. Check that both devices are on Wi-Fi.',
         );
       } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+        final error = const SocketException(
+          'The video connection failed before a frame reached PrivARcy.',
+        );
+        _failFirstVideoFrame(error);
         onStatus('Could not connect. Check Wi-Fi and Windows Firewall.');
       }
     };
@@ -284,6 +302,19 @@ class PairingClient {
       throw const FormatException('PrivARcy returned an invalid video answer.');
     }
     await _peer!.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
+    onStatus('Connected to the PC. Waiting for the first camera frame…');
+    try {
+      await firstVideoFrame.future.timeout(
+        const Duration(seconds: 20),
+        onTimeout: () => throw TimeoutException(
+          'No video frame reached PrivARcy. Check the Wi-Fi and PC firewall.',
+        ),
+      );
+    } finally {
+      if (identical(_firstVideoFrame, firstVideoFrame)) {
+        _firstVideoFrame = null;
+      }
+    }
   }
 
   Future<void> revoke() async {
@@ -425,7 +456,18 @@ class PairingClient {
         !_responseCompleter!.isCompleted) {
       _responseCompleter!.complete(decoded);
     } else if (type == 'state' && decoded['state'] == 'streaming') {
-      onStatus('Video is arriving at PrivARcy for local redaction.');
+      final firstFrame = _firstVideoFrame;
+      if (firstFrame != null && !firstFrame.isCompleted) {
+        firstFrame.complete();
+      }
+      onStatus('PrivARcy received the first frame. Local redaction is active.');
+    }
+  }
+
+  void _failFirstVideoFrame(Object error) {
+    final firstFrame = _firstVideoFrame;
+    if (firstFrame != null && !firstFrame.isCompleted) {
+      firstFrame.completeError(error);
     }
   }
 
@@ -433,6 +475,10 @@ class PairingClient {
     final wasStopped = _stopped;
     _stopped = true;
     _connected = false;
+    _failFirstVideoFrame(
+      const SocketException('The phone video connection was stopped.'),
+    );
+    _firstVideoFrame = null;
     _downloadClient?.close(force: true);
     _downloadClient = null;
     _httpClient?.close(force: true);

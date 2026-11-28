@@ -6,6 +6,7 @@ out — no transformers/torch types leak past this module.
 """
 
 import logging
+import threading
 from typing import Callable, List, Optional, Tuple
 
 import numpy as np
@@ -15,7 +16,9 @@ from .models import OCRResult
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "microsoft/trocr-base-stage1"
+PRINTED_MODEL = "microsoft/trocr-base-printed"
+HANDWRITTEN_MODEL = "microsoft/trocr-base-handwritten"
+DEFAULT_MODEL = PRINTED_MODEL
 
 
 def _default_loader(model_name: str):
@@ -46,7 +49,8 @@ def _resolve_device(requested: Optional[str]) -> str:
     try:
         import torch
         return "cuda" if torch.cuda.is_available() else "cpu"
-    except ImportError:
+    except Exception as exc:
+        logger.warning("Could not detect a CUDA device (%s); using CPU.", exc)
         return "cpu"
 
 
@@ -54,9 +58,9 @@ class TrOCREngine:
     """Loads TrOCR once, then runs repeated OCR on cropped regions.
 
     Parameters:
-        model_name: Hugging Face model id. "microsoft/trocr-base-stage1"
-                     (general-purpose) or "microsoft/trocr-small-printed"
-                     (lighter, printed text) are common choices.
+        model_name: Hugging Face model id. The application uses
+                    microsoft/trocr-base-printed and
+                    microsoft/trocr-base-handwritten.
         device: "cuda", "cpu", or None to auto-detect.
         _loader: Internal hook for dependency injection in tests. Not
                   intended for normal use.
@@ -82,8 +86,18 @@ class TrOCREngine:
         if hasattr(self.model, "to"):
             try:
                 self.model.to(self.device)
-            except Exception:
-                logger.warning("Could not move model to device='%s'; continuing on default device.", self.device)
+            except Exception as exc:
+                logger.warning("Could not move model to device='%s' (%s); falling back to CPU.", self.device, exc)
+                self.device = "cpu"
+                try:
+                    self.model.to(self.device)
+                except Exception as cpu_exc:
+                    raise OCRError(f"Could not initialize TrOCR on CPU after device failure: {cpu_exc}") from cpu_exc
+        if hasattr(self.model, "eval"):
+            try:
+                self.model.eval()
+            except Exception as exc:
+                raise OCRError(f"Could not initialize TrOCR model '{model_name}': {exc}") from exc
 
         logger.info("TrOCREngine ready | model='%s' device='%s'", self.model_name, self.device)
 
@@ -120,13 +134,39 @@ class TrOCREngine:
 
         try:
             pixel_values = self.processor(images=pil_image, return_tensors="pt").pixel_values
-            outputs = self.model.generate(pixel_values, output_scores=True, return_dict_in_generate=True)
+            if hasattr(pixel_values, "to"):
+                pixel_values = pixel_values.to(self.device)
+            try:
+                import torch
+                with torch.inference_mode():
+                    outputs = self.model.generate(
+                        pixel_values,
+                        output_scores=True,
+                        return_dict_in_generate=True,
+                        max_new_tokens=128,
+                    )
+            except ImportError:
+                outputs = self.model.generate(
+                    pixel_values,
+                    output_scores=True,
+                    return_dict_in_generate=True,
+                    max_new_tokens=128,
+                )
             text = self.processor.batch_decode(outputs.sequences, skip_special_tokens=True)[0]
             confidence = self._score_to_confidence(outputs)
         except Exception as exc:
             raise OCRError(f"TrOCR inference failed: {exc}") from exc
 
-        return OCRResult(text=text.strip(), confidence=confidence, bbox=bbox, frame_id=frame_id, source_class=source_class)
+        if self.model_name == PRINTED_MODEL:
+            recognition_type = "printed"
+        elif self.model_name == HANDWRITTEN_MODEL:
+            recognition_type = "handwritten"
+        else:
+            recognition_type = None
+        return OCRResult(
+            text=text.strip(), confidence=confidence, bbox=bbox, frame_id=frame_id,
+            source_class=source_class, recognition_type=recognition_type,
+        )
 
     def read_regions(
         self,
@@ -172,10 +212,13 @@ class TrOCREngine:
         if not scores:
             return 0.0
 
-        try:
-            import torch
-        except ImportError:
-            torch = None
+        torch = None
+        if any(not isinstance(step_scores, (list, tuple)) for step_scores in scores):
+            try:
+                import torch as torch_module
+                torch = torch_module
+            except ImportError:
+                pass
 
         probs = []
         for step_scores in scores:
@@ -190,3 +233,73 @@ class TrOCREngine:
                 )
 
         return sum(probs) / len(probs) if probs else 0.0
+
+
+class TrOCRPairEngine:
+    """Keep both pretrained recognizers loaded and select the best crop result."""
+
+    def __init__(
+        self,
+        device: Optional[str] = None,
+        _engine_factory: Optional[Callable[..., TrOCREngine]] = None,
+    ) -> None:
+        factory = _engine_factory or TrOCREngine
+        self.engines: dict[str, TrOCREngine] = {}
+        self.errors: dict[str, str] = {}
+        self._lock = threading.Lock()
+        for recognition_type, model_name in (
+            ("printed", PRINTED_MODEL),
+            ("handwritten", HANDWRITTEN_MODEL),
+        ):
+            try:
+                self.engines[recognition_type] = factory(model_name=model_name, device=device)
+            except Exception as exc:
+                self.errors[recognition_type] = str(exc)
+                logger.warning("Could not load %s TrOCR model: %s", recognition_type, exc)
+        if not self.engines:
+            details = "; ".join(f"{name}: {error}" for name, error in self.errors.items())
+            raise OCRError(f"Neither pretrained TrOCR model could be loaded. {details}")
+
+    def read_region(
+        self,
+        frame: np.ndarray,
+        bbox: Tuple[float, float, float, float],
+        frame_id: Optional[str] = None,
+        source_class: Optional[str] = None,
+    ) -> OCRResult:
+        results: List[OCRResult] = []
+        errors: List[str] = []
+        # Serialize use of shared model instances; callers may have live and offline sessions.
+        with self._lock:
+            for recognition_type, engine in self.engines.items():
+                try:
+                    result = engine.read_region(frame, bbox, frame_id, source_class)
+                    result.recognition_type = recognition_type
+                    results.append(result)
+                except OCRError as exc:
+                    errors.append(f"{recognition_type}: {exc}")
+        if not results:
+            raise OCRError("Both TrOCR models failed on this text region. " + "; ".join(errors))
+        nonempty = [result for result in results if result.text.strip()]
+        return max(nonempty or results, key=lambda result: result.confidence)
+
+    def status(self) -> dict:
+        return {
+            "models": {
+                name: {
+                    "model": model.model_name,
+                    "loaded": True,
+                    "device": model.device,
+                    "error": "",
+                }
+                for name, model in self.engines.items()
+            } | {
+                name: {
+                    "model": PRINTED_MODEL if name == "printed" else HANDWRITTEN_MODEL,
+                    "loaded": False,
+                    "device": None,
+                    "error": error,
+                }
+                for name, error in self.errors.items()
+            }
+        }

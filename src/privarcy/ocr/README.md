@@ -1,103 +1,86 @@
-# ocr
+# OCR
 
-Reads text out of the cropped regions `yolo_detection` already found
-(IDs, documents, screens) using **TrOCR** (Hugging Face `transformers`),
-and returns the recognized text mapped back to its frame and bounding box.
+PrivARcy detects text lines across processed frames, reads each crop with
+Microsoft's pretrained TrOCR models, and sends recognized text through the
+existing PII rules and redaction pipeline. YOLO continues to detect its
+configured object classes independently.
 
-```
-yolo_detection detections (bbox + class) → ocr (this package) → text + confidence,
-    linked to frame_id + bbox → decision_engine (regex/PII rules)
-```
+## Processing flow
 
----
-
-## 1. Layout
-
-```
-ocr/
-├── __init__.py       # public API
-├── exceptions.py       # OCRError
-├── models.py             # OCRResult — the output contract
-├── engine.py               # TrOCREngine — loads TrOCR, crops, runs inference
-├── cli.py                    # runs OCR over yolo_detection's JSON output
-└── tests/
-    └── test_ocr.py
+```text
+PaddleOCR text detection (OpenCV fallback)
+    -> line crops with original-frame coordinates
+    -> microsoft/trocr-base-printed and microsoft/trocr-base-handwritten
+    -> PII rules -> existing redaction pipeline
 ```
 
-## 2. How it works
+Both TrOCR models are loaded once, reused across offline and live processing,
+and choose CUDA when available with CPU fallback. When both results are
+available, the higher-confidence reading is used. A matching PII rule triggers
+automatic text redaction even when the OCR confidence is low; confidence is
+not the sensitivity classifier.
+
+When PaddleOCR supplies a high-confidence line reading with no PII-rule match,
+PrivARcy skips TrOCR for that line to save CPU time. PII-shaped PaddleOCR
+readings are redacted directly even if the per-frame TrOCR budget is exhausted;
+otherwise they also proceed to TrOCR. High-confidence non-PII readings are not
+cached, so changing text at the same screen location is checked again on the
+next frame.
+
+Recorded video limits new TrOCR reads to
+`PipelineConfig.ocr_max_new_lines_per_frame` (default: 4) per frame, while
+cached lines are reused on subsequent frames. Still images read every detected
+line in one pass. This bounds per-frame CPU work without reducing image
+coverage.
+
+PaddleOCR is the primary line detector where its runtime is supported. If it
+cannot be installed or initialized, the existing OpenCV line localizer runs as
+a fallback. The fallback can miss handwriting and low-contrast text.
+
+## Installation and downloads
+
+```powershell
+.\scripts\setup.ps1 -WithOcr
+.\scripts\run.ps1 -Ocr
+```
+
+On Windows, the `-WithOcr` setup creates the side-by-side `.venv-ocr` with
+Python 3.12, leaving the default `.venv` untouched. PaddleOCR/PaddlePaddle are
+installed only on Python versions before 3.13. Python 3.13 can still run the
+application, but its OCR detector uses the clearly reported OpenCV fallback
+unless a compatible Paddle runtime is installed. The extra includes
+`transformers`, `torch<2.7` on Windows, Pillow, PaddleOCR, and PaddlePaddle;
+NumPy is kept below 2 for the PaddlePaddle 2.x runtime. TrOCR checkpoints and PaddleOCR
+detector weights download and cache automatically the first time OCR is used;
+initial use requires network access and sufficient disk space. No fine-tuning
+is performed.
+
+Settings distinguishes an initialized PaddleOCR detector from an uninitialized
+detector and from an active OpenCV fallback. Video-job summaries also report
+the number of frames sent to OCR, lines found/read, PII matches, text
+redactions, and OCR errors without logging recognized text.
+
+## API
 
 ```python
-from ocr import TrOCREngine
+from privarcy.ocr import TrOCRPairEngine
 
-engine = TrOCREngine(model_name="microsoft/trocr-base-stage1")
-result = engine.read_region(frame, bbox=(120, 55, 310, 90), frame_id=42, source_class="document")
-print(result.text, result.confidence)
+engine = TrOCRPairEngine()
+result = engine.read_region(frame, bbox=(120, 55, 310, 90), frame_id="frame-42")
+print(result.text, result.confidence, result.recognition_type, result.bbox)
 ```
 
-1. `bbox` is clamped to the frame's actual bounds (a box that runs
-   slightly outside the frame doesn't crash) — a fully-outside or
-   zero-area box raises `OCRError` instead of silently returning garbage.
-2. The region is cropped, converted BGR→RGB, and wrapped as a PIL image
-   (what `TrOCRProcessor` expects).
-3. `model.generate(..., output_scores=True, return_dict_in_generate=True)`
-   runs the actual OCR, returning both the decoded text and per-token
-   generation scores.
-4. **Confidence** is derived from those scores: the average, across every
-   generated token, of that token's own softmax probability (i.e. how
-   "sure" the model was about each character/word it picked). This is
-   *not* a calibrated probability of correctness — it's a relative
-   signal. A low value reliably means the model struggled; a high value
-   means it was confident, but confidence isn't the same as accuracy.
-5. Result is an `OCRResult`: text, confidence, the *original* frame's
-   bbox coordinates (not the crop's), and the `frame_id`/`source_class`
-   you passed in, so it can be traced back to exactly where it came from.
+`bbox` is in the original frame's coordinates. Invalid or fully out-of-frame
+boxes raise `OCRError`; `read_regions()` skips an individual invalid region
+and continues processing the rest of the batch.
 
-`read_regions()` is the batch version — feed it every detection from a
-`yolo_detection.DetectionResult` in one call; a single bad region
-(degenerate bbox, inference error) is skipped with a logged warning
-rather than losing every other reading from that frame.
+The backend exposes `process_image(image)` and
+`process_image_file(input_path, output_path)` for offline images. Offline videos
+and live camera sessions use the same `FrameEngine` redaction stages.
 
-## 3. CLI — chains directly onto yolo_detection's output
+## Validation
 
-```bash
-python -m ocr.cli \
-    --frames-dir frames_out --detections-dir detections_out \
-    --output-dir ocr_out --classes document,credit_card --conf 0.3
-```
-
-For every `detections_out/*.json` file (written by `yolo_detection.cli`),
-finds the matching frame image, crops every detection whose class is in
-`--classes` (omit to run OCR on every detection regardless of class) and
-whose confidence clears `--min-detection-confidence`, runs TrOCR on each,
-and writes one JSON per frame with all the recognized text.
-
-## 4. Install
-
-```bash
-pip install transformers torch pillow
-```
-
-> **Note on this development environment:** `transformers` + `torch` +
-> TrOCR's model weights is a multi-GB download — the same disk
-> constraint already hit with `ultralytics` (7.4GB free in this
-> sandbox). `TrOCREngine` accepts an injectable model loader (the same
-> pattern used for `YOLODetector`), and all 12 tests run against a fake
-> processor/model that mimics TrOCR's real call shape (`processor(images=...)`,
-> `model.generate(..., output_scores=True, return_dict_in_generate=True)`,
-> `processor.batch_decode(...)`) — covering crop/bbox validation, batch
-> skip-on-error behavior, confidence derivation, and JSON serialization.
-> The actual model load and a real forward pass are untested here —
-> recommend a smoke test against a real image with real text once
-> installed in an environment with enough disk space.
-
-## 5. Tests
-
-```bash
-python -m unittest ocr.tests.test_ocr -v
-```
-
-12 tests covering: loader-failure wrapping, CPU device fallback,
-correct text/confidence extraction, invalid-frame and degenerate/
-out-of-bounds bbox handling (including the "partially outside, should
-clamp not reject" case), inference-failure wrapping, batch behavior
-(all-valid and skip-bad-continue), and `to_dict()`/`to_json()` shape.
+Unit tests inject small fake model loaders and verify crop handling, model
+selection, original-coordinate mapping, OCR-to-PII redaction, and error
+handling without downloading the model checkpoints. Real model inference
+requires a separate smoke test with network access and sufficient compute.

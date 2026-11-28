@@ -9,43 +9,66 @@
 </head>
 <body data-secure-url="__SECURE_URL__" data-ca-url="__CA_URL__" data-fingerprint="__FINGERPRINT__">
 <main>
-  <h1>Connect your phone camera</h1>
+  <div class="eyebrow">PRIVARcy · PRIVATE BY DESIGN</div>
+  <h1>Bring your phone camera into PrivARcy</h1>
+  <p class="intro">Choose the connection that feels right. Your video stays on your computer.</p>
   <section id="trust">
-    <p>Secure setup is needed once for this phone. After that, scanning a new QR code opens the camera page directly.</p>
-    <p>Before installing, compare this QR-code certificate fingerprint with the one shown in PrivARcy:</p>
-    <code id="fingerprint"></code>
-    <p id="trust-status" class="note" role="status"></p>
-    <a id="download-ca" class="action">Download certificate (verify before trust)</a>
-    <details id="android-steps">
-      <summary>Android setup steps</summary>
-      <ol>
-        <li>Download the certificate, then inspect its SHA-256 fingerprint on your phone before installing it as a CA. It must match the fingerprint shown in PrivARcy; do not trust it if you cannot verify the match.</li>
-        <li>Open Android Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate. Menu names vary by phone; Android may require a screen lock.</li>
-        <li>Return to this page and tap Continue securely.</li>
-      </ol>
-    </details>
-    <details id="ios-steps">
-      <summary>iPhone or iPad setup steps</summary>
-      <ol>
-        <li>Download the configuration profile. Before enabling trust, inspect the certificate's SHA-256 fingerprint in the profile details; it must match the fingerprint shown in PrivARcy. Do not trust it if you cannot verify the match.</li>
-        <li>In Settings, tap Profile Downloaded, then install the PrivARcy profile.</li>
-        <li>Open Settings → General → About → Certificate Trust Settings and enable full trust for the PrivARcy root certificate.</li>
-        <li>Return here only after verifying the installed certificate fingerprint against PrivARcy.</li>
-      </ol>
-    </details>
-    <label>
-      <input id="fingerprint-verified" type="checkbox">
-      I verified the downloaded certificate's SHA-256 fingerprint against the value shown in PrivARcy.
-    </label>
-    <a id="secure-link" class="action">Continue securely</a>
-    <p class="note">This local certificate is protected on this PC and remains the same between PrivARcy sessions. Never bypass a browser certificate warning.</p>
+    <article class="choice-card recommended">
+      <div class="choice-icon">✦</div>
+      <div>
+        <h2>PrivARcy Companion</h2>
+        <p>Recommended · no certificate installation</p>
+      </div>
+      <p class="choice-copy">Close this tab, open the Companion app, and scan the same QR shown on your computer. The app verifies the connection automatically and remembers this computer.</p>
+    </article>
+    <article class="choice-card">
+      <div class="choice-icon browser-icon">↗</div>
+      <div>
+        <h2>Use this browser instead</h2>
+        <p>Optional · one-time secure setup</p>
+      </div>
+      <p class="choice-copy">Browser camera access needs a trusted local certificate. Choose this only if you want to use your phone's browser.</p>
+      <button id="browser-choice" class="action">Set up browser camera</button>
+    </article>
+    <div id="browser-setup" class="hidden">
+      <h2 class="setup-title">Secure browser setup</h2>
+      <p>Compare the SHA-256 fingerprint below with the one shown in PrivARcy before trusting the certificate.</p>
+      <code id="fingerprint"></code>
+      <p id="trust-status" class="note" role="status"></p>
+      <a id="download-ca" class="action">Download certificate</a>
+      <details id="android-steps">
+        <summary>Android setup steps</summary>
+        <ol>
+          <li>Download the certificate, then inspect its SHA-256 fingerprint on your phone before installing it as a CA. It must match the fingerprint shown in PrivARcy; do not trust it if you cannot verify the match.</li>
+          <li>Open Android Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate. Menu names vary by phone; Android may require a screen lock.</li>
+          <li>Return to this page after installing and verifying the certificate.</li>
+        </ol>
+      </details>
+      <details id="ios-steps">
+        <summary>iPhone or iPad setup steps</summary>
+        <ol>
+          <li>Download the configuration profile. Before enabling trust, inspect the certificate's SHA-256 fingerprint in the profile details; it must match the fingerprint shown in PrivARcy. Do not trust it if you cannot verify the match.</li>
+          <li>In Settings, tap Profile Downloaded, then install the PrivARcy profile.</li>
+          <li>Open Settings → General → About → Certificate Trust Settings and enable full trust for the PrivARcy root certificate.</li>
+          <li>Return here only after verifying the installed certificate fingerprint against PrivARcy.</li>
+        </ol>
+      </details>
+      <label class="verify-choice">
+        <input id="fingerprint-verified" type="checkbox">
+        I checked the fingerprint and choose to trust this certificate.
+      </label>
+      <a id="secure-link" class="action">Continue securely</a>
+      <p class="note">The certificate is stored securely on this PC and stays the same between PrivARcy sessions. Never bypass a browser certificate warning.</p>
+      <button id="companion-choice" class="secondary">Not now — use PrivARcy Companion</button>
+    </div>
   </section>
   <section id="camera" class="hidden">
+    <h2>You're connected</h2>
     <p id="status" class="status" role="status">Choose a camera, then tap Start Camera.</p>
     <label for="facing">Camera</label>
     <select id="facing"><option value="environment">Rear camera</option><option value="user">Front camera</option></select>
     <video id="preview" autoplay muted playsinline></video>
-    <button id="start">Start Camera</button>
+    <button id="start" class="action">Start Camera</button>
     <button id="stop" class="secondary" disabled>Stop Camera</button>
     <p id="active" class="active hidden">CAMERA ACTIVE · connecting to PrivARcy</p>
     <p class="note">Video is sent directly to PrivARcy on your local network. Frames are processed on this PC and are not recorded by phone pairing.</p>

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import time
 
-from PyQt5.QtCore import QSettings, QSize, Qt, QUrl
+from PyQt5.QtCore import QEvent, QEasingCurve, QSettings, QSize, Qt, QTimer, QUrl, QVariantAnimation
 from PyQt5.QtGui import QDesktopServices, QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QStackedWidget,
@@ -14,9 +15,10 @@ from PyQt5.QtWidgets import (
 import privarcy
 from privarcy import paths
 
-from . import theme
+from . import fx, theme
 from .flyout import FlyoutMenu, HoverController
 from .icons import make_icon
+from .splash import SplashScene
 from .widgets import button, label
 from .workers import BackendLoader
 
@@ -25,6 +27,7 @@ NAV = [
     ("Correction Log", "log"), ("History & Outputs", "history"),
 ]
 SIDEBAR_WIDTH = theme.SIDEBAR_WIDTH
+SPLASH_MIN_SECONDS = 7.4        # let the complete intro finish before revealing the workspace
 ICON = 22
 SETTINGS_MENU = [("redaction", "settings", "Redaction Defaults"), ("classes", "target", "Detection Classes"),
                  ("thresholds", "settings", "Confidence Thresholds"), ("camera", "camera", "Camera Defaults"),
@@ -49,6 +52,7 @@ class MainWindow(QMainWindow):
         self.current = "Dashboard"
         self._busy = 0
         self._loader = None
+        self._splash_t0 = time.monotonic()
 
         root = QWidget()
         root.setObjectName("Root")
@@ -65,28 +69,10 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ load states
     def _build_loading(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setAlignment(Qt.AlignCenter)
-        lay.setSpacing(10)
-        if self.logo_path:
-            logo = QLabel()
-            pm = QPixmap(self.logo_path)
-            if not pm.isNull():
-                logo.setPixmap(pm.scaled(64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                logo.setAlignment(Qt.AlignCenter)
-                lay.addWidget(logo)
-        t = label("Starting PrivARcy", "PageTitle")
-        t.setAlignment(Qt.AlignCenter)
-        lay.addWidget(t)
-        self.loading_text = label("Loading the detection model and preparing storage…", "Muted")
-        self.loading_text.setAlignment(Qt.AlignCenter)
-        lay.addWidget(self.loading_text)
-        bar = QProgressBar()
-        bar.setRange(0, 0)
-        bar.setFixedWidth(260)
-        lay.addWidget(bar, alignment=Qt.AlignHCenter)
-        return w
+        self.splash = SplashScene(self.logo_path)
+        self.loading_text = self.splash            # same setText() API as the old label
+        self.splash.setText("Preparing the workspace…")
+        return self.splash
 
     def _build_error(self) -> QWidget:
         w = QWidget()
@@ -109,6 +95,8 @@ class MainWindow(QMainWindow):
         return w
 
     def start_loading(self) -> None:
+        self._splash_t0 = time.monotonic()
+        self.splash.restart()
         self.top_stack.setCurrentIndex(0)
         self._loader = BackendLoader()
         self._loader.loaded.connect(self._on_loaded)
@@ -120,6 +108,14 @@ class MainWindow(QMainWindow):
         self.top_stack.setCurrentIndex(1)
 
     def _on_loaded(self, service) -> None:
+        """Hold the start-up scene for a moment so its animation can play, then reveal the app."""
+        remaining = SPLASH_MIN_SECONDS - (time.monotonic() - self._splash_t0) if fx.enabled() else 0.0
+        if remaining > 0.05 and self.top_stack.currentIndex() == 0 and self.isVisible():
+            QTimer.singleShot(int(remaining * 1000), lambda: self._reveal(service))
+        else:
+            self._reveal(service)
+
+    def _reveal(self, service) -> None:
         self.service = service
         self._restore_settings()
         from .pages.dashboard import DashboardPage
@@ -136,7 +132,9 @@ class MainWindow(QMainWindow):
             page = cls(self)
             self.pages[name] = page
             self.page_stack.addWidget(page)
+        fx.stagger(self.pages["Dashboard"].body)
         self.top_stack.setCurrentIndex(2)
+        fx.fade_in(self.app_widget, 520)
         self.default_face_mode = str(self.settings.value("default_face_mode", "auto"))
         if self.settings.value("sidebar_collapsed", False) in (True, "true"):
             self.set_collapsed(True)
@@ -153,6 +151,7 @@ class MainWindow(QMainWindow):
         self.sidebar = sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
         sidebar.setFixedWidth(SIDEBAR_WIDTH)
+        sidebar.installEventFilter(self)
         sl = QVBoxLayout(sidebar)
         sl.setContentsMargins(14, 16, 14, 14)
         sl.setSpacing(5)
@@ -162,6 +161,7 @@ class MainWindow(QMainWindow):
         bl = QHBoxLayout(brand)
         bl.setContentsMargins(12, 10, 12, 10)
         bl.setSpacing(12)
+        self.brand_layout = bl
         mark = QLabel()
         mark.setFixedSize(34, 34)
         mark.setAlignment(Qt.AlignCenter)
@@ -169,7 +169,8 @@ class MainWindow(QMainWindow):
         if not pm.isNull():
             mark.setPixmap(pm.scaled(34, 34, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
-            mark.setPixmap(make_icon("shield", "#FFFFFF", 30).pixmap(30, 30))
+            mark.setPixmap(make_icon("shield", "#FFFFFF", 22).pixmap(22, 22))
+            mark.setStyleSheet("background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #8A6CFF, stop:1 #5B3DF5); border-radius: 10px;")
         bl.addWidget(mark)
         self.brand_name = QLabel("PrivARcy")
         self.brand_name.setObjectName("BrandName")
@@ -192,8 +193,9 @@ class MainWindow(QMainWindow):
         self.new_job_btn.setIcon(make_icon("plus", "#FFFFFF", 20))
         self.new_job_btn.setCursor(Qt.PointingHandCursor)
         self.new_job_btn.clicked.connect(lambda: self.navigate("Dashboard"))
+        fx.glow(self.new_job_btn)
         sl.addWidget(self.new_job_btn)
-        self.activity_btn = self._plain_nav("Activity", "bell", lambda: self.navigate("History & Outputs"))
+        self.activity_btn = self._plain_nav("Activity", "bell", lambda: self.navigate("History & Outputs"), checkable=False)
         sl.addWidget(self.activity_btn)
         self.settings_btn = self._plain_nav("Settings", "settings", lambda: self.navigate("Settings"))
         self.nav_buttons["Settings"] = self.settings_btn
@@ -209,11 +211,15 @@ class MainWindow(QMainWindow):
         self.busy_label.setContentsMargins(12, 2, 0, 0)
         sl.addWidget(self.busy_label)
 
+        self.nav_indicator = fx.SlidingHighlight(sidebar)
+        self.nav_indicator.lower()
+        self._pulse = fx.Pulse(lambda a: self.busy_label.setStyleSheet(f"color: rgba(140, 116, 255, {a:.2f});"))
+        self._collapse_anim = None
         self.page_stack = QStackedWidget()
         lay.addWidget(sidebar)
         lay.addWidget(self.page_stack, 1)
         self.page_stack.setObjectName("PageStack")
-        self.page_stack.setStyleSheet("QStackedWidget#PageStack { background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #F3EEFF, stop:0.22 #FAFAFC, stop:1 #FAFAFC); }")
+        self.page_stack.setStyleSheet("QStackedWidget#PageStack { background: qradialgradient(cx:0.82, cy:0, radius:0.75, fx:0.82, fy:0, stop:0 #EAE3FF, stop:0.45 #F6F3FF, stop:1 #FAFAFC); }")
         self.app_widget = w
         self._build_flyouts(w)
         self.collapse_btn = QPushButton(w)
@@ -261,10 +267,10 @@ class MainWindow(QMainWindow):
         self.settings_hover = HoverController(self.settings_btn, settings_menu, host)
         self.profile_hover = HoverController(self.profile_btn, profile_menu, host)
 
-    def _plain_nav(self, text: str, icon: str, callback) -> QPushButton:
+    def _plain_nav(self, text: str, icon: str, callback, checkable: bool = True) -> QPushButton:
         b = QPushButton("  " + text)
         b.setObjectName("NavButton")
-        b.setCheckable(True)
+        b.setCheckable(checkable)
         b.setCursor(Qt.PointingHandCursor)
         b.setIcon(make_icon(icon, theme.SIDEBAR_TEXT, ICON))
         b.setIconSize(QSize(ICON, ICON))
@@ -300,26 +306,97 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Copied", "Diagnostics were copied to the clipboard. They contain no video content or camera passwords.")
 
     # ------------------------------------------------------------------ collapse
+    def eventFilter(self, obj, event) -> bool:
+        if obj is getattr(self, "sidebar", None):
+            if event.type() == QEvent.Enter and self.collapsed:
+                self.set_collapsed(False)
+            elif event.type() == QEvent.Leave and not self.collapsed:
+                self.set_collapsed(True)
+        return super().eventFilter(obj, event)
+
     def _place_collapse(self) -> None:
         if hasattr(self, "collapse_btn"):
-            width = theme.SIDEBAR_COLLAPSED if self.collapsed else SIDEBAR_WIDTH
-            self.collapse_btn.move(width - 13, 78)
+            self.collapse_btn.move(self.sidebar.width() - 13, 78)
             self.collapse_btn.setIcon(make_icon("chevron-right" if self.collapsed else "chevron-left", "#B8B8CE", 14))
             self.collapse_btn.raise_()
 
-    def set_collapsed(self, collapsed: bool) -> None:
-        self.collapsed = collapsed
-        self.sidebar.setFixedWidth(theme.SIDEBAR_COLLAPSED if collapsed else SIDEBAR_WIDTH)
+    def _apply_collapsed_texts(self, collapsed: bool) -> None:
         self.brand_name.setVisible(not collapsed)
+        self.brand_layout.setContentsMargins(0 if collapsed else 12, 0 if collapsed else 10,
+                                             0 if collapsed else 12, 0 if collapsed else 10)
+        self.brand_layout.setAlignment(Qt.AlignCenter if collapsed else Qt.AlignVCenter)
         self.busy_label.setVisible(not collapsed)
         for btn, text in [(b, b.property("label") or b.property("page")) for b in self.nav_buttons.values()] + [(self.activity_btn, "Activity")]:
             btn.setText("" if collapsed else "  " + str(text).replace("&", "&&"))
             btn.setToolTip(str(text) if collapsed else "")
+            btn.setFixedWidth(50 if collapsed else SIDEBAR_WIDTH - 28)
+            btn.setStyleSheet("text-align: center; padding-left: 0; padding-right: 0;" if collapsed else "")
         self.new_job_btn.setText("" if collapsed else "  New job")
         self.profile_btn.setText("" if collapsed else "  Local workspace")
         self.status_pill.setText("" if collapsed else self._pill_text)
+        for btn in (self.new_job_btn, self.profile_btn, self.status_pill):
+            btn.setFixedWidth(50 if collapsed else SIDEBAR_WIDTH - 28)
+            btn.setStyleSheet("text-align: center; padding-left: 0; padding-right: 0;" if collapsed else "")
+        self.refresh_badges()
+
+    def set_collapsed(self, collapsed: bool, animate: bool | None = None) -> None:
+        """Collapse to an icon rail or expand. Animated (width glides, labels hide/show at the right moment) unless disabled."""
+        target = theme.SIDEBAR_COLLAPSED if collapsed else SIDEBAR_WIDTH
+        animate = (fx.enabled() and self.isVisible()) if animate is None else animate
+        self.collapsed = collapsed
         self.settings.setValue("sidebar_collapsed", collapsed)
-        self._place_collapse()
+        if self._collapse_anim is not None:
+            self._collapse_anim.stop()
+        if not animate or self.sidebar.width() == target:
+            self.sidebar.setFixedWidth(target)
+            self._apply_collapsed_texts(collapsed)
+            self._place_collapse()
+            self.nav_indicator.sync(False)
+            return
+        if collapsed:
+            self._apply_collapsed_texts(True)             # labels go first, then the rail narrows
+        anim = QVariantAnimation(self)
+        anim.setDuration(320)
+        anim.setEasingCurve(QEasingCurve.InOutCubic)
+        anim.setStartValue(self.sidebar.width())
+        anim.setEndValue(target)
+        restored = {"done": collapsed}
+
+        def step(value) -> None:
+            self.sidebar.setFixedWidth(int(value))
+            self._place_collapse()
+            self.nav_indicator.sync(False)
+            if not restored["done"] and int(value) >= SIDEBAR_WIDTH - 24:      # wide enough for the labels again
+                restored["done"] = True
+                self._apply_collapsed_texts(False)
+                fx.fade_in(self.brand_name, 200)
+
+        anim.valueChanged.connect(step)
+
+        def finish() -> None:
+            if not restored["done"]:
+                self._apply_collapsed_texts(self.collapsed)
+            self.nav_indicator.sync(False)
+
+        anim.finished.connect(finish)
+        self._collapse_anim = anim
+        anim.start()
+
+    def set_focus_window(self, on: bool) -> None:
+        """Real full screen for the live picture: hide the sidebar and fill the display; restore on exit."""
+        if on:
+            self._was_maximized = self.isMaximized()
+            self.sidebar.hide()
+            self.collapse_btn.hide()
+            self.showFullScreen()
+        elif self.isFullScreen() or not self.sidebar.isVisible():
+            self.sidebar.show()
+            self.collapse_btn.show()
+            self._place_collapse()
+            if getattr(self, "_was_maximized", True):
+                self.showMaximized()
+            else:
+                self.showNormal()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -332,13 +409,19 @@ class MainWindow(QMainWindow):
         if self.service is None:
             return
         diag = self.service.diagnostics()
-        ocr_ok, model_ok = diag["ocr"]["available"], diag["detector"]["loaded"]
-        if not model_ok:
-            text, ok, icon = "  Detector not loaded", False, "warn"
+        ocr_ok = diag["ocr"]["available"]
+        offline_ready = diag["models"]["offline"]["loaded"]
+        realtime_ready = diag["models"]["realtime"]["loaded"]
+        if not offline_ready and not realtime_ready:
+            text, ok, icon = "  Models load on use", True, "check"
         elif not ocr_ok:
             text, ok, icon = "  OCR unavailable", False, "warn"
-        else:
+        elif offline_ready and realtime_ready:
             text, ok, icon = "  Models ready", True, "check"
+        elif offline_ready:
+            text, ok, icon = "  Offline model ready", True, "check"
+        else:
+            text, ok, icon = "  Real-time model ready", True, "check"
         self._pill_text = text
         self.status_pill.setText("" if self.collapsed else text)
         self.status_pill.setProperty("ok", ok)
@@ -369,11 +452,16 @@ class MainWindow(QMainWindow):
         if old is not None and self.current != name:
             old.on_hide()
         self.current = name
-        self.page_stack.setCurrentWidget(self.pages[name])
+        page = self.pages[name]
+        if self.page_stack.currentWidget() is not page:
+            fx.stagger(page.body)                         # cascade the new page in (set up before it is shown)
+        self.page_stack.setCurrentWidget(page)
         for text, b in self.nav_buttons.items():
             active = text == name
             b.setChecked(active)
             b.setIcon(make_icon(b.property("icon_name"), "#FFFFFF" if active else theme.SIDEBAR_TEXT, ICON))
+        if name in self.nav_buttons:
+            self.nav_indicator.follow(self.nav_buttons[name])
         self.pages[name].on_show()
         for menu in (getattr(self, "settings_menu", None), getattr(self, "profile_menu", None)):
             if menu is not None:
@@ -387,7 +475,12 @@ class MainWindow(QMainWindow):
         self._busy += 1 if busy else -1
         self._busy = max(0, self._busy)
         self.busy_label.setText("● Working…" if self._busy else "Local processing")
-        self.busy_label.setStyleSheet("color: #8C74FF;" if self._busy else "")
+        if self._busy:
+            self.busy_label.setStyleSheet("color: #8C74FF;")
+            self._pulse.start()
+        else:
+            self._pulse.stop()
+            self.busy_label.setStyleSheet("")
 
     def refresh_badges(self) -> None:
         if self.service is None:
@@ -404,7 +497,7 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------------------- persistence
     _KEYS = ("redaction_method", "screen_policy", "hold_missed_detections", "temporal_smoothing",
-             "ocr_enabled", "ocr_model", "detection_interval", "live_ocr_enabled")
+             "ocr_enabled", "detection_interval", "live_ocr_enabled")
 
     def persist_settings(self) -> None:
         c = self.service.config
@@ -428,6 +521,12 @@ class MainWindow(QMainWindow):
             values["enabled_classes"] = set(v if isinstance(v, list) else [v])
         if values:
             self.service.update_settings(**values)
+        default_offline_model = str(self.service.model_paths["offline"])
+        default_realtime_model = str(self.service.model_paths["realtime"])
+        self.service.configure_models(
+            str(s.value("offline_model_path", default_offline_model)),
+            str(s.value("realtime_model_path", default_realtime_model)),
+        )
 
     # ------------------------------------------------------------------- close
     def closeEvent(self, event) -> None:

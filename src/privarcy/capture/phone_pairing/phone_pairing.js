@@ -13,10 +13,24 @@ const facing = document.getElementById("facing");
 const fingerprint = document.getElementById("fingerprint");
 const trustStatus = document.getElementById("trust-status");
 const fingerprintVerified = document.getElementById("fingerprint-verified");
+const browserSetup = document.getElementById("browser-setup");
+const browserChoice = document.getElementById("browser-choice");
+const companionChoice = document.getElementById("companion-choice");
 const secureUrl = document.body.dataset.secureUrl;
 const caUrl = document.body.dataset.caUrl;
 
 fingerprint.textContent = document.body.dataset.fingerprint;
+browserChoice.addEventListener("click", () => {
+  browserSetup.classList.remove("hidden");
+  browserChoice.classList.add("hidden");
+  browserSetup.scrollIntoView({ behavior: "smooth", block: "start" });
+});
+companionChoice.addEventListener("click", () => {
+  browserSetup.classList.add("hidden");
+  browserChoice.classList.remove("hidden");
+  fingerprintVerified.checked = false;
+  updateSecureLink();
+});
 const pairingQuery = new URLSearchParams(location.search);
 const qrFingerprint = pairingQuery.get("ca_sha256") || "";
 const normalizedQrFingerprint = qrFingerprint.replace(/:/g, "").toLowerCase();
@@ -24,7 +38,7 @@ const normalizedPageFingerprint = document.body.dataset.fingerprint.replace(/:/g
 const fingerprintMatches = /^[a-f0-9]{64}$/.test(normalizedQrFingerprint)
   && normalizedQrFingerprint === normalizedPageFingerprint;
 if (!fingerprintMatches) {
-  trustStatus.textContent = "The certificate fingerprint in this QR code does not match PrivARcy. Do not install a certificate.";
+  trustStatus.textContent = "The certificate fingerprint in this QR code does not match PrivARcy. Do not install or trust this certificate.";
   downloadLink.removeAttribute("href");
   secureLink.removeAttribute("href");
   downloadLink.setAttribute("aria-disabled", "true");

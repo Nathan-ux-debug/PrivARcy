@@ -1,7 +1,7 @@
 """Video Processing: the editor.
 
-Left: the frame with a live preview of exactly what will be redacted. Right: Auto Blur (class chips + face choices),
-Manual Blur (draw regions) and Magic Blur (click an object). Every option change re-renders the preview immediately from
+Left: the frame with a live preview of exactly what will be redacted. Right: Auto Blur (class chips + face choices)
+and Manual Blur (draw regions). Every option change re-renders the preview immediately from
 cached detections (see ``privarcy.pipeline.preview``) - no new inference, and the same rules as the real processing pass.
 """
 
@@ -11,16 +11,18 @@ from pathlib import Path
 from typing import Dict, Optional
 
 import cv2
-from PyQt5.QtCore import QTimer, Qt, QUrl
+from PyQt5.QtCore import QSize, QTimer, Qt, QUrl
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
-    QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QProgressBar, QPushButton, QSlider, QStackedWidget,
-    QVBoxLayout, QWidget,
+    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QProgressBar, QPushButton, QSlider, QStackedWidget,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from privarcy.faces import MODE_HELP, FaceMode
-from privarcy.pipeline.plan import EditPlan, ManualRegion
+from privarcy.pipeline.plan import EditPlan
 from ..canvas import FrameCanvas
+from ..icons import make_icon
+from ..manual_blur import ManualBlurPanel
 from ..widgets import (
     Banner, Card, FaceTile, Page, Pill, Segmented, StatTile, bgr_to_pixmap, button, chip_button, clear_layout, human_bytes,
     human_duration, label,
@@ -43,8 +45,8 @@ def read_frame(path: str, index: int):
 
 class VideoPage(Page):
     def __init__(self, app) -> None:
-        super().__init__("Edit & preview", "Choose what to hide. The preview updates as soon as you change an option, "
-                                           "and the same settings are used when you process.")
+        super().__init__("Edit & preview", "Shape the final result as you watch. The preview moves with the footage "
+                                           "and updates instantly as you choose what to hide.")
         self.app = app
         self.video_path: Optional[str] = None
         self.info: Optional[dict] = None
@@ -98,19 +100,9 @@ class VideoPage(Page):
         self.canvas.setMinimumHeight(340)
         self.canvas.clicked.connect(self._canvas_clicked)
         self.canvas.rect_drawn.connect(self._region_drawn)
+        self.canvas.stroke_drawn.connect(self._stroke_drawn)
         card.add(self.canvas)
-        row = QHBoxLayout()
-        self.time_label = label("0:00 / 0:00", "Faint")
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(0, 0)
-        self.slider.valueChanged.connect(self._slider_changed)
-        self.play_btn = QPushButton("▶ Play")
-        self.play_btn.clicked.connect(self._toggle_play)
-        self.slider.sliderPressed.connect(self._stop_play)   # dragging the slider pauses
-        row.addWidget(self.play_btn)
-        row.addWidget(self.time_label)
-        row.addWidget(self.slider, 1)
-        card.add(row)
+        card.add(self._build_transport())
         self.file_label = label("", "Muted", wrap=True)
         card.add(self.file_label)
         self.meta_label = label("", "Faint", wrap=True)
@@ -121,16 +113,62 @@ class VideoPage(Page):
         left.addStretch()
         return left
 
+    def _build_transport(self) -> QWidget:
+        """Player bar under the video: round play button, frame steps, time, and the scrubber."""
+        bar = QFrame()
+        bar.setObjectName("Transport")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(10, 8, 16, 8)
+        row.setSpacing(8)
+        self.play_btn = QPushButton()
+        self.play_btn.setObjectName("PlayButton")
+        self.play_btn.setFixedSize(42, 42)
+        self.play_btn.setIconSize(QSize(20, 20))
+        self.play_btn.setCursor(Qt.PointingHandCursor)
+        self.play_btn.setToolTip("Play / pause the preview")
+        self.play_btn.clicked.connect(self._toggle_play)
+        self.back_btn = QToolButton()
+        self.fwd_btn = QToolButton()
+        for b, name, tip, delta in ((self.back_btn, "step-back", "Previous frame", -1), (self.fwd_btn, "step-forward", "Next frame", 1)):
+            b.setObjectName("StepButton")
+            b.setFixedSize(34, 34)
+            b.setIcon(make_icon(name, "#4A3F8F", 18))
+            b.setIconSize(QSize(18, 18))
+            b.setToolTip(tip)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, d=delta: self._step(d))
+        self.time_label = label("0:00 / 0:00", "TimeLabel")
+        self.time_label.setMinimumWidth(84)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 0)
+        self.slider.valueChanged.connect(self._slider_changed)
+        self.slider.sliderPressed.connect(self._stop_play)   # dragging the slider pauses
+        row.addWidget(self.play_btn)
+        row.addWidget(self.back_btn)
+        row.addWidget(self.fwd_btn)
+        row.addSpacing(6)
+        row.addWidget(self.time_label)
+        row.addWidget(self.slider, 1)
+        self._set_play_icon(False)
+        return bar
+
+    def _set_play_icon(self, playing: bool) -> None:
+        self.play_btn.setIcon(make_icon("pause" if playing else "play", "#FFFFFF" if self.play_btn.isEnabled() else "#B9B4D6", 20))
+        self.play_btn.setToolTip("Pause" if playing else "Play")
+
+    def _step(self, delta: int) -> None:
+        self._stop_play()
+        self.slider.setValue(max(0, min(self.slider.maximum(), self.slider.value() + delta)))
+
     def _build_right(self) -> QVBoxLayout:
         right = QVBoxLayout()
         right.setSpacing(12)
-        self.tabs = Segmented([("auto", "Auto Blur"), ("manual", "Manual Blur"), ("magic", "Magic Blur")], "auto")
+        self.tabs = Segmented([("auto", "Auto Blur"), ("manual", "Manual Blur")], "auto")
         self.tabs.changed.connect(self._tab_changed)
         right.addWidget(self.tabs)
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_auto())
         self.stack.addWidget(self._build_manual())
-        self.stack.addWidget(self._build_magic())
         right.addWidget(self.stack)
 
         style = Card("Blur style")
@@ -199,44 +237,12 @@ class VideoPage(Page):
         return host
 
     def _build_manual(self) -> QWidget:
-        host = QWidget()
-        lay = QVBoxLayout(host)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(12)
-        card = Card("Manual Blur")
-        card.add(label("Draw a region over anything you want to hide. It stays in place for the time range you set.", "Muted", wrap=True))
-        self.shape = Segmented([("rect", "Rectangle"), ("ellipse", "Ellipse")], "rect")
-        card.add(self.shape)
-        self.draw_btn = button("Draw new region", "Primary", "region", callback=self._toggle_draw)
-        self.draw_btn.setCheckable(True)
-        card.add(self.draw_btn)
-        lay.addWidget(card)
-        self.regions_card = Card("Regions")
-        self.regions_body = QVBoxLayout()
-        self.regions_card.add(self.regions_body)
-        lay.addWidget(self.regions_card)
-        lay.addStretch(1)
-        return host
-
-    def _build_magic(self) -> QWidget:
-        host = QWidget()
-        lay = QVBoxLayout(host)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(12)
-        card = Card("Magic Blur")
-        card.add(label("Click an object in the video to blur its shape. It is followed through the video by what it looks like "
-                       "and where it is.", "Muted", wrap=True))
-        self.magic_btn = button("Click objects in the video", "Primary", "wand", callback=self._toggle_magic)
-        self.magic_btn.setCheckable(True)
-        card.add(self.magic_btn)
-        card.add(label("Works on things the detector knows (faces, cards, screens, plates). For anything else, use Manual Blur.", "Faint", wrap=True))
-        lay.addWidget(card)
-        self.magic_card = Card("Selected objects")
-        self.magic_body = QVBoxLayout()
-        self.magic_card.add(self.magic_body)
-        lay.addWidget(self.magic_card)
-        lay.addStretch(1)
-        return host
+        self.manual = ManualBlurPanel(lambda: self.info, self._seconds)
+        self.manual.bind_plan(self.plan)
+        self.manual.changed.connect(self._render)
+        self.manual.mode_changed.connect(self.canvas.set_mode)
+        self.manual.brush_changed.connect(self.canvas.set_brush_radius)
+        return self.manual
 
     def _build_run_card(self) -> QFrame:
         box = QFrame()
@@ -284,7 +290,8 @@ class VideoPage(Page):
         ocr = self.app.service.ocr_provider.status()
         self.ocr_chip.setChecked(bool(cfg.ocr_enabled and ocr["available"]))
         self.ocr_chip.setEnabled(bool(ocr["available"]))
-        self.ocr_note.setText("OCR reads text inside document, screen and card regions; only sensitive-looking text is blurred."
+        self.ocr_note.setText("PaddleOCR (or the OpenCV fallback) finds text across the frame. Printed and handwritten TrOCR "
+                              "models read each line; PII rules decide what is blurred."
                               if ocr["available"] else "OCR is unavailable on this device, so sensitive text cannot be detected yet. " + ocr["reason"])
         self.ocr_note.setStyleSheet("" if ocr["available"] else "color: #C77700;")
         self.method.set_current(cfg.redaction_method, emit=False)
@@ -342,6 +349,7 @@ class VideoPage(Page):
             return
         self.video_path, self.info = path, info
         self.plan = EditPlan()
+        self.manual.bind_plan(self.plan)
         self._cache.clear()
         self.analysis = None
         self.scan = None
@@ -363,7 +371,6 @@ class VideoPage(Page):
             t.set_value("—")
         self.progress.setValue(0)
         self._refresh_regions()
-        self._refresh_magic()
         self._set_status("Ready", "accent", "Scanning faces…")
         self._start_scan()
 
@@ -371,15 +378,14 @@ class VideoPage(Page):
     def _start_scan(self) -> None:
         if not self.video_path or self.scan_worker is not None:
             return
-        self.policy = None
-        self.preview = None
-        self.analysis = None
+        self.policy = self.app.service.new_face_policy(self.mode.current() or "auto", book=None)
+        self.preview = self.app.service.create_preview(self.policy)
         self._clear_tiles()
-        self.scan_label.setText("Scanning the video for people…")
+        self.scan_label.setText("People scan is running in the background. Preview playback has started.")
         self.scan_bar.setValue(0)
         self.scan_bar.show()
         self.rescan_btn.setEnabled(False)
-        self.canvas.set_busy("Scanning faces…")
+        self.canvas.set_busy("People scan is running…")
         self.start_btn.setEnabled(False)
         self.scan_worker = ScanWorker(self.app.service, self.video_path)
         self.scan_worker.progress.connect(lambda d, t: self.scan_bar.setValue(int(d / max(t, 1) * 100)))
@@ -387,14 +393,18 @@ class VideoPage(Page):
         self.scan_worker.error.connect(self._scan_failed)
         self.scan_worker.finished.connect(self._scan_finished)
         self.scan_worker.start()
+        self._load_frame()
 
     def _scan_done(self, scan) -> None:
+        self.app.refresh_status()
         self.scan = scan
         self._scan_ids = {i.face_id for i in scan.identities()}
         self._build_policy(scan.book)
         n = len(scan.identities())
-        self.scan_label.setText(f"{n} {'person' if n == 1 else 'people'} found. Faces that leave and come back may be listed twice; "
-                                f"in Auto mode an unrecognised face is simply blurred.")
+        self.scan_label.setText(
+            f"{n} {'person' if n == 1 else 'people'} found. HOG matching is a baseline; returning faces under different "
+            f"lighting or pose may be listed separately."
+        )
 
     def _scan_failed(self, message: str) -> None:
         self.scan = None
@@ -439,12 +449,12 @@ class VideoPage(Page):
             self.slider.setValue(0)
             self._debounce.stop()
         self._playing = True
-        self.play_btn.setText("⏸ Pause")
+        self._set_play_icon(True)
         self._load_frame()
 
     def _stop_play(self) -> None:
         self._playing = False
-        self.play_btn.setText("▶ Play")
+        self._set_play_icon(False)
 
     def _after_frame_shown(self) -> None:
         if self._playing:
@@ -465,7 +475,20 @@ class VideoPage(Page):
     # ------------------------------------------------------------------ frame analysis
     def _load_frame(self) -> None:
         """Analyse the chosen frame once (slow: runs the detector) then render instantly."""
-        if not self.video_path or self.preview is None or self.scan_worker is not None:
+        if not self.video_path or self.preview is None:
+            return
+        if self.scan_worker is not None:
+            frame = read_frame(self.video_path, self.frame_index)
+            if frame is None:
+                self._stop_play()
+                return
+            self.canvas.set_frame(frame)
+            self.canvas.set_busy("")
+            if self._autoplay_pending:
+                self._autoplay_pending = False
+                self._start_play()
+            else:
+                self._after_frame_shown()
             return
         if self.frame_index in self._cache:
             self.analysis = self._cache[self.frame_index]
@@ -518,7 +541,8 @@ class VideoPage(Page):
             self._update_summary()
             return
         result = self.preview.render(self.analysis, self.plan, self._seconds())
-        self.canvas.set_frame(result.image, result.overlays)
+        self.canvas.set_frame(result.image, [o for o in result.overlays if o.kind != "region"])   # drawings get their own outlines
+        self.canvas.set_marks(self.manual.marks(self._seconds()))
         self._update_counts(result)
         self._update_summary()
 
@@ -584,97 +608,27 @@ class VideoPage(Page):
     # ------------------------------------------------------------------ canvas interaction
     def _canvas_clicked(self, x: float, y: float) -> None:
         tab = self.tabs.current()
-        if tab == "magic" and self.preview is not None and self.analysis is not None:
-            target = self.preview.magic_target_at(self.analysis, x, y)
-            if target is None:
-                self.banner.show_message("Nothing the detector knows is at that spot. Use Manual Blur to draw over it.", "info")
-                return
-            self.banner.hide()
-            self.plan.magic.append(target)
-            self._refresh_magic()
-            self._render()
-        elif tab == "auto" and self.policy is not None:
+        if tab == "auto" and self.policy is not None:
             overlay = self.canvas.overlay_at(x, y)
             if overlay is not None and overlay.kind == "face" and overlay.face_id and FaceMode.parse(self.mode.current()) != FaceMode.EVERY:
                 self._tile_clicked(overlay.face_id)
 
     def _tab_changed(self, key: str) -> None:
-        self.stack.setCurrentIndex({"auto": 0, "manual": 1, "magic": 2}[key])
-        self.draw_btn.setChecked(False)
-        self.magic_btn.setChecked(key == "magic")
-        self.canvas.set_mode("magic" if key == "magic" else "select")
-
-    def _toggle_draw(self) -> None:
-        self.magic_btn.setChecked(False)
-        self.canvas.set_mode("draw" if self.draw_btn.isChecked() else "select")
-
-    def _toggle_magic(self) -> None:
-        self.draw_btn.setChecked(False)
-        self.canvas.set_mode("magic" if self.magic_btn.isChecked() else "select")
+        self.stack.setCurrentIndex({"auto": 0, "manual": 1}[key])
+        self.manual.activate(key == "manual")
+        self.canvas.set_mode(self.manual.canvas_mode() if key == "manual" else "select")
 
     def _region_drawn(self, x1: float, y1: float, x2: float, y2: float) -> None:
-        if not self.info:
-            return
-        w, h = self.info["width"], self.info["height"]
-        self.plan.manual.append(ManualRegion(x1 / w, y1 / h, x2 / w, y2 / h, shape=self.shape.current() or "rect", start=0.0, end=None,
-                                             label=f"Region {len(self.plan.manual) + 1}"))
-        self.draw_btn.setChecked(False)
-        self.canvas.set_mode("select")
-        self._refresh_regions()
-        self._render()
+        if self.info:
+            self.manual.add_box(x1, y1, x2, y2)
 
-    # ------------------------------------------------------------------ regions + magic lists
+    def _stroke_drawn(self, points) -> None:
+        if self.info:
+            self.manual.add_stroke(points)
+
+    # ------------------------------------------------------------------ regions
     def _refresh_regions(self) -> None:
-        clear_layout(self.regions_body)
-        if not self.plan.manual:
-            self.regions_body.addWidget(label("No regions yet. Press “Draw new region”, then drag on the video.", "Faint", wrap=True))
-            return
-        duration = float((self.info or {}).get("duration") or 0.0)
-        for i, region in enumerate(self.plan.manual):
-            row = QHBoxLayout()
-            row.addWidget(label(f"{region.label} · {region.shape}", "SectionTitle"), 1)
-            row.addWidget(label("from", "Faint"))
-            start = QDoubleSpinBox(); start.setRange(0, max(duration, 0.1)); start.setDecimals(1); start.setSuffix(" s"); start.setValue(region.start)
-            end = QDoubleSpinBox(); end.setRange(0, max(duration, 0.1)); end.setDecimals(1); end.setSuffix(" s")
-            end.setValue(region.end if region.end is not None else duration)
-            start.valueChanged.connect(lambda v, r=region: self._set_region_time(r, start=v))
-            end.valueChanged.connect(lambda v, r=region: self._set_region_time(r, end=v))
-            row.addWidget(start)
-            row.addWidget(label("to", "Faint"))
-            row.addWidget(end)
-            row.addWidget(button("Delete", "Ghost", callback=lambda r=region: self._delete_region(r)))
-            wrap = QWidget(); wrap.setLayout(row)
-            self.regions_body.addWidget(wrap)
-
-    def _set_region_time(self, region, start=None, end=None) -> None:
-        if start is not None:
-            region.start = start
-        if end is not None:
-            region.end = None if end >= float((self.info or {}).get("duration") or 0.0) - 0.05 else end
-        self._render()
-
-    def _delete_region(self, region) -> None:
-        self.plan.manual.remove(region)
-        self._refresh_regions()
-        self._render()
-
-    def _refresh_magic(self) -> None:
-        clear_layout(self.magic_body)
-        if not self.plan.magic:
-            self.magic_body.addWidget(label("Nothing selected yet.", "Faint"))
-            return
-        for target in self.plan.magic:
-            row = QHBoxLayout()
-            row.addWidget(label(target.label or target.name, "SectionTitle"), 1)
-            row.addWidget(label("followed through the video", "Faint"))
-            row.addWidget(button("Remove", "Ghost", callback=lambda t=target: self._remove_magic(t)))
-            wrap = QWidget(); wrap.setLayout(row)
-            self.magic_body.addWidget(wrap)
-
-    def _remove_magic(self, target) -> None:
-        self.plan.magic.remove(target)
-        self._refresh_magic()
-        self._render()
+        self.manual.refresh()
 
     # ------------------------------------------------------------------ summary
     def _update_summary(self) -> None:
@@ -700,16 +654,15 @@ class VideoPage(Page):
             parts.append(", ".join(names))
         if self.plan.manual:
             parts.append(f"{len(self.plan.manual)} manual region{'s' if len(self.plan.manual) != 1 else ''}")
-        if self.plan.magic:
-            parts.append(f"{len(self.plan.magic)} magic object{'s' if len(self.plan.magic) != 1 else ''}")
         parts.append(self.method.current() or "Blur")
         self.summary_label.setText("  ·  ".join(parts) if parts else "Nothing selected to blur.")
 
     # --------------------------------------------------------------------- run
     def _set_controls_enabled(self, enabled: bool) -> None:
-        for w in (*self.chips.values(), self.mode, self.method, self.strength, self.tabs, self.draw_btn, self.magic_btn, self.shape,
-                  self.rescan_btn, self.slider, self.play_btn, self.choose_btn):
+        for w in (*self.chips.values(), self.mode, self.method, self.strength, self.tabs, self.manual,
+                  self.rescan_btn, self.slider, self.play_btn, self.back_btn, self.fwd_btn, self.choose_btn):
             w.setEnabled(enabled or w is self.choose_btn)
+        self._set_play_icon(self._playing)
         if enabled:
             self._load_options()
 
@@ -774,6 +727,7 @@ class VideoPage(Page):
         self.cancel_btn.setEnabled(False)
         self.app.set_busy(False)
         self.app.refresh_badges()
+        self.app.refresh_status()
 
     def _show_result(self, r) -> None:
         clear_layout(self.result_body)

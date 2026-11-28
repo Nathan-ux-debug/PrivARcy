@@ -1,7 +1,6 @@
 """Sensitive-text stage: localise -> OCR -> PII rules -> decision.
 
-For each region YOLO flagged as an OCR context (document, screen, id_card,
-credit_card) this stage
+For each text line detected across the frame this stage
 
   1. crops the region (with a small margin) and locates text LINES inside it,
   2. converts every line box back into ORIGINAL frame coordinates
@@ -27,9 +26,12 @@ import numpy as np
 
 from privarcy.decision import DecisionEngine, DecisionInput, DecisionThresholds, DecisionTier
 from privarcy.ocr.localizer import TextLocalizer
+
 from .config import PipelineConfig, box_iou
 
 logger = logging.getLogger(__name__)
+
+PADDLE_FAST_PATH_CONFIDENCE = 0.98
 
 
 @dataclass
@@ -45,10 +47,13 @@ class TextFinding:
 
 @dataclass
 class TextStats:
+    frames_sent_to_ocr: int = 0
     lines_found: int = 0
+    lines_attempted: int = 0
     lines_read: int = 0
     lines_cached: int = 0
     lines_deferred: int = 0        # found but not read this frame (OCR budget)
+    pii_matches: int = 0
     uncertain: int = 0             # PII-like text read with LOW OCR confidence (not redacted on its own)
     too_small: int = 0
     ocr_errors: int = 0
@@ -58,7 +63,9 @@ class TextRedactionStage:
     def __init__(self, provider, config: PipelineConfig, localizer: Optional[TextLocalizer] = None) -> None:
         self.provider = provider
         self.config = config
-        self.localizer = localizer or TextLocalizer(min_height=config.ocr_min_line_height)
+        shared_localizer = getattr(provider, "localizer", None) if provider is not None else None
+        self.localizer = localizer or shared_localizer or TextLocalizer(min_height=config.ocr_min_line_height)
+        self.localizer.min_height = config.ocr_min_line_height
         self.engine = DecisionEngine(
             thresholds=DecisionThresholds(t_high=config.auto_redact_confidence, t_low=config.review_min_confidence)
         )
@@ -67,7 +74,7 @@ class TextRedactionStage:
 
     @property
     def available(self) -> bool:
-        return bool(self.config.ocr_enabled and self.provider is not None and self.provider.status()["available"])
+        return bool(self.config.ocr_enabled and self.provider is not None and self.provider.get() is not None)
 
     def expire(self, run_index: int, max_gap: int) -> None:
         self._cache = [e for e in self._cache if run_index - e["run"] <= max_gap]
@@ -80,12 +87,14 @@ class TextRedactionStage:
         run_index: int,
         frame_id: str,
         stats: Optional[TextStats] = None,
+        max_new_lines: Optional[int] = None,
     ) -> List[TextFinding]:
         stats = stats or self.stats
         engine = self.provider.get() if self.provider is not None else None
         if engine is None:
             return []
 
+        stats.frames_sent_to_ocr += 1
         height, width = frame.shape[:2]
         rx1, ry1, rx2, ry2 = region
         mx = int((rx2 - rx1) * 0.02)
@@ -101,49 +110,95 @@ class TextRedactionStage:
         stats.lines_found += len(lines)
 
         findings: List[TextFinding] = []
-        budget = self.config.ocr_max_new_lines_per_frame
+        budget = self.config.ocr_max_new_lines_per_frame if max_new_lines is None else max_new_lines
         for line in lines:
             box = line.bbox
             if box[3] - box[1] < self.config.ocr_min_line_height:
                 stats.too_small += 1
                 continue
 
+            paddle_text = (line.recognized_text or "").strip()
+            paddle_confidence = line.recognition_confidence
+            paddle_decision = None
+            paddle_patterns = []
+            if paddle_text:
+                paddle_decision = self.engine.decide(
+                    DecisionInput(
+                        frame_id=frame_id, bbox=box, detected_class=None,
+                        ocr_text=paddle_text, ocr_confidence=float(paddle_confidence or 0.0),
+                    )
+                )
+                paddle_patterns = self._patterns_from(paddle_decision)
+
             entry = self._match_cache(box, source_class)
-            if entry is not None:
+            if entry is not None and not (
+                paddle_patterns and entry["tier"] == DecisionTier.PASS_THROUGH
+            ):
                 entry["bbox"], entry["run"] = box, run_index
                 stats.lines_cached += 1
                 if entry["tier"] != DecisionTier.PASS_THROUGH:
                     findings.append(self._finding(entry, new=False))
                 continue
+            if entry is not None:
+                self._cache.remove(entry)
 
-            if budget <= 0:
-                stats.lines_deferred += 1
-                continue
-            budget -= 1
+            # Paddle's high-confidence non-PII readings avoid the much slower TrOCR pair.
+            # Sensitivity still comes from PII rules, never from confidence alone.
+            use_trocr = not (
+                paddle_text
+                and paddle_confidence is not None
+                and paddle_confidence >= PADDLE_FAST_PATH_CONFIDENCE
+                and not paddle_patterns
+            )
+            if use_trocr and budget <= 0:
+                if paddle_patterns:
+                    # Preserve a rule-based redaction without exceeding the TrOCR budget.
+                    use_trocr = False
+                else:
+                    stats.lines_deferred += 1
+                    continue
+            if use_trocr and budget > 0:
+                budget -= 1
 
-            try:
-                result = engine.read_region(frame, box, frame_id=frame_id, source_class=source_class)
-            except Exception as exc:
-                stats.ocr_errors += 1
-                logger.debug("OCR failed for a line (%s)", exc)
-                continue
+            stats.lines_attempted += 1
+            result = None
+            if use_trocr:
+                try:
+                    result = engine.read_region(frame, box, frame_id=frame_id, source_class=source_class)
+                except Exception as exc:
+                    stats.ocr_errors += 1
+                    logger.debug("OCR failed for a line (%s)", exc)
+                    if not paddle_patterns:
+                        continue
             stats.lines_read += 1
 
-            decision = self.engine.decide(
-                DecisionInput(
-                    frame_id=frame_id, bbox=box, detected_class=None,
-                    ocr_text=result.text, ocr_confidence=float(result.confidence),
+            decision = paddle_decision
+            trocr_patterns = []
+            if result is not None:
+                decision = self.engine.decide(
+                    DecisionInput(
+                        frame_id=frame_id, bbox=box, detected_class=None,
+                        ocr_text=result.text, ocr_confidence=float(result.confidence),
+                    )
                 )
-            )
-            patterns = self._patterns_from(decision)
-            tier = decision.tier
+                trocr_patterns = self._patterns_from(decision)
+            patterns = list(dict.fromkeys(paddle_patterns + trocr_patterns))
+            if decision is None:
+                continue
+            stats.pii_matches += len(patterns)
+            # A matching PII rule is the sensitivity signal; OCR confidence
+            # must not turn a recognized sensitive value into pass-through.
+            tier = DecisionTier.AUTO_REDACT if patterns else decision.tier
             if patterns and tier == DecisionTier.PASS_THROUGH:
                 stats.uncertain += 1   # PII-shaped text, OCR too unsure to act on alone
             entry = {
                 "bbox": box, "run": run_index, "tier": tier, "patterns": patterns,
-                "conf": float(result.confidence), "len": len(result.text or ""), "source": source_class,
+                "conf": float(result.confidence if result is not None else paddle_confidence or 0.0),
+                "len": max(len(paddle_text), len(result.text or "") if result is not None else 0),
+                "source": source_class,
             }
-            self._cache.append(entry)
+            if result is not None or patterns:
+                self._cache.append(entry)
             if tier != DecisionTier.PASS_THROUGH:
                 findings.append(self._finding(entry, new=True))
         return findings

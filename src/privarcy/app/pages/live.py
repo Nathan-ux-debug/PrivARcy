@@ -9,14 +9,18 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict, Optional
 
-from PyQt5.QtCore import QTimer, QUrl
-from PyQt5.QtGui import QDesktopServices
+from PyQt5.QtCore import Qt, QTimer, QUrl
+from PyQt5.QtGui import QDesktopServices, QKeySequence
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
+    QPushButton,
+    QShortcut,
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
@@ -30,7 +34,9 @@ from privarcy.capture.security import mask_url
 from privarcy.faces import MODE_HELP, FaceMode
 from privarcy.pipeline.preview import Overlay
 
+from .. import fx
 from ..canvas import FrameCanvas
+from ..icons import make_icon, make_pixmap
 from ..widgets import Banner, Card, FaceTile, Page, Pill, Segmented, StatTile, bgr_to_pixmap, button, clear_layout, label
 from ..workers import FuncWorker
 
@@ -66,8 +72,20 @@ class LivePage(Page):
         cols = QHBoxLayout()
         cols.setSpacing(12)
         cols.addLayout(self._build_left(), 7)
-        cols.addLayout(self._build_right(), 3)
+        right = self._build_right()
+        right.setContentsMargins(0, 0, 0, 0)
+        self.right_host = QWidget()                      # wrapped so full view can hide the whole side panel at once
+        self.right_host.setLayout(right)
+        cols.addWidget(self.right_host, 3)
         self.body.addLayout(cols)
+        self._full = False
+        self._fullscreen = False
+        self.mode.changed.connect(lambda k: self.focus_mode.set_current(k, emit=False))
+        self.focus_mode.changed.connect(lambda k: self.mode.set_current(k))
+        self.focus_mode.set_current(self.mode.current() or 'auto', emit=False)
+        self._esc = QShortcut(QKeySequence(Qt.Key_Escape), self, activated=lambda: self.set_full_view(False))
+        self._esc.setEnabled(False)
+        self._label_buttons()
         self._set_running(False)
         self._refresh_paired_devices()
         restored_pairing = getattr(self.app.service, "phone_pairing", None)
@@ -92,7 +110,29 @@ class LivePage(Page):
         row.addWidget(self.status_pill)
         self.status_text = label("Pick a source and press Start.", "Muted", wrap=True)
         row.addWidget(self.status_text, 1)
+        self.full_btn = button("Full view", "", "expand", callback=lambda: self.set_full_view(not self._full))
+        self.fullscreen_btn = button("Fullscreen", "", "expand", callback=lambda: self.set_full_view(True, fullscreen=True))
+        row.addWidget(self.full_btn)
+        row.addWidget(self.fullscreen_btn)
         card.add(row)
+        self.focus_bar = QFrame()
+        self.focus_bar.setObjectName("FocusBar")
+        fb = QHBoxLayout(self.focus_bar)
+        fb.setContentsMargins(12, 8, 12, 8)
+        fb.setSpacing(10)
+        self.f_start = button("Start", "Primary", "play", callback=lambda: self.start_btn.click())
+        self.f_stop = button("Stop", "Danger", "stop", "#D92D20", callback=lambda: self.stop_btn.click())
+        fb.addWidget(self.f_start)
+        fb.addWidget(self.f_stop)
+        self.focus_mode = Segmented(FACE_MODES, "auto")
+        fb.addWidget(self.focus_mode)
+        fb.addStretch(1)
+        self.focus_stats = label("", "Muted")
+        self.focus_stats.setMinimumWidth(280)
+        self.focus_stats.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        fb.addWidget(self.focus_stats)
+        self.focus_bar.hide()
+        card.add(self.focus_bar)
         left.addWidget(card, 1)
         grid = QGridLayout()
         grid.setSpacing(10)
@@ -119,6 +159,7 @@ class LivePage(Page):
         self.kind = Segmented([("local", "Built-in/USB"), ("phone", "Phone"), ("network", "IP camera")], "local")
         self.kind.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.kind.changed.connect(lambda k: self.source_stack.setCurrentIndex({"local": 0, "phone": 1, "network": 2}[k]))
+        self.kind.changed.connect(lambda k: self.pair_button.setVisible(k == "phone"))
         src.add(self.kind)
         self.source_stack = QStackedWidget()
         self.source_stack.addWidget(self._build_local())
@@ -126,6 +167,8 @@ class LivePage(Page):
         self.source_stack.addWidget(self._build_network())
         src.add(self.source_stack)
         self.pair_button = button("Connect Phone with QR", "Primary", "camera", callback=self._connect_phone)
+        self.pair_button.setMinimumHeight(44)
+        self.pair_button.setVisible(False)              # shown with the Phone tab (see kind.changed)
         src.add(self.pair_button)
         self.test_label = label("", "Faint", wrap=True)
         src.add(self.test_label)
@@ -197,32 +240,91 @@ class LivePage(Page):
         return w
 
     def _build_phone(self) -> QWidget:
-        w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(0, 8, 0, 0); lay.setSpacing(8)
-        lay.addWidget(label(
-            "Use the native PrivARcy Companion app to scan the QR code and stream the phone's built-in camera.",
+        w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(0, 8, 0, 0); lay.setSpacing(10)
+        card = QFrame()
+        card.setObjectName("PhonePairingCard")
+        phone_lay = QVBoxLayout(card)
+        phone_lay.setContentsMargins(16, 16, 16, 16)
+        phone_lay.setSpacing(12)
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        badge = QLabel()
+        badge.setFixedSize(44, 44)
+        badge.setAlignment(Qt.AlignCenter)
+        badge.setPixmap(make_pixmap("phone", "#FFFFFF", 22))
+        badge.setStyleSheet("background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #8A6CFF, stop:1 #5B3DF5); border-radius: 14px;")
+        head.addWidget(badge, 0, Qt.AlignTop)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        text.addWidget(label("Your phone, now a private camera", "SectionTitle"))
+        text.addWidget(label(
+            "A direct camera link. Your footage stays on this computer.",
             "Faint", wrap=True,
         ))
-        lay.addWidget(label("Existing phone camera app stream (optional)", "SectionTitle", wrap=True))
+        head.addLayout(text, 1)
+        phone_lay.addLayout(head)
+        for n, step in enumerate(("Open PrivARcy Companion on the phone (same Wi-Fi).",
+                                  "Choose “Connect Phone with QR” and scan the code.",
+                                  "Tap Start Camera. Redacted video appears here."), 1):
+            r = QHBoxLayout()
+            r.setSpacing(10)
+            num = QLabel(str(n))
+            num.setFixedSize(22, 22)
+            num.setAlignment(Qt.AlignCenter)
+            num.setObjectName("StepNum")
+            r.addWidget(num, 0, Qt.AlignTop)
+            r.addWidget(label(step, "Muted", wrap=True), 1)
+            phone_lay.addLayout(r)
+        trust_note = QLabel("NO CERTIFICATE INSTALL · COMPANION VERIFIES THIS PC AUTOMATICALLY")
+        trust_note.setWordWrap(True)
+        trust_note.setStyleSheet(
+            "color: #5944C8; background: #EEEAFE; border: 1px solid #DDD5FF; "
+            "border-radius: 10px; padding: 9px 10px; font-size: 9px; font-weight: 700;"
+        )
+        phone_lay.addWidget(trust_note)
+        card.setStyleSheet(
+            "QFrame#PhonePairingCard { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, "
+            "stop:0 #FBFAFF, stop:1 #F1EDFF); border: 1px solid #E3DCFF; border-radius: 18px; }"
+        )
+        lay.addWidget(card)
+
+        self.phone_adv_btn = QPushButton("Use another phone camera app instead")
+        self.phone_adv_btn.setObjectName("Ghost")
+        self.phone_adv_btn.setCheckable(True)
+        self.phone_adv_btn.setCursor(Qt.PointingHandCursor)
+        lay.addWidget(self.phone_adv_btn)
+        self.phone_advanced = QWidget()
+        adv = QVBoxLayout(self.phone_advanced)
+        adv.setContentsMargins(0, 0, 0, 0)
+        adv.setSpacing(8)
+        adv.addWidget(label("Existing phone camera app stream (optional)", "SectionTitle", wrap=True))
         self.phone_preset = QComboBox()
         self.phone_preset.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.phone_preset.setMinimumContentsLength(14)
         for key, info in PHONE_PRESETS.items():
             self.phone_preset.addItem(info["title"], key)
         self.phone_preset.currentIndexChanged.connect(self._phone_changed)
-        lay.addWidget(self.phone_preset)
+        adv.addWidget(self.phone_preset)
         row = QHBoxLayout()
         self.phone_host = QLineEdit(); self.phone_host.setPlaceholderText("Phone IP, e.g. 192.168.1.50")
         self.phone_port = QSpinBox(); self.phone_port.setRange(1, 65535); self.phone_port.setMaximumWidth(90)
         row.addWidget(self.phone_host, 1); row.addWidget(self.phone_port)
-        lay.addLayout(row)
+        adv.addLayout(row)
         self.phone_hint = label("", "Faint", wrap=True)
-        lay.addWidget(self.phone_hint)
-        lay.addWidget(label(
+        adv.addWidget(self.phone_hint)
+        adv.addWidget(label(
             "These fields are only for existing camera apps that provide a video stream; QR pairing does not use them.",
             "Faint", wrap=True,
         ))
+        self.phone_advanced.hide()
+        lay.addWidget(self.phone_advanced)
+        self.phone_adv_btn.toggled.connect(self._toggle_phone_advanced)
         self._phone_changed()
         return w
+
+    def _toggle_phone_advanced(self, on: bool) -> None:
+        self.phone_advanced.setVisible(on)
+        self.phone_adv_btn.setText("Hide the other-app fields" if on else "Use another phone camera app instead")
 
     def _build_network(self) -> QWidget:
         w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(0, 8, 0, 0); lay.setSpacing(8)
@@ -327,7 +429,7 @@ class LivePage(Page):
             self.banner.show_message(str(exc), "warn")
             return
         self.banner.hide()
-        self._set_status("Starting", "info", f"Opening {source.display}…")
+        self._set_status("Starting", "info", f"Loading the real-time model and opening {source.display}…")
         self._set_running(True)
         mode = self.mode.current() or "auto"
         self.start_worker = FuncWorker(self.app.service.start_live, source, w, h, 30.0, mode)
@@ -338,6 +440,7 @@ class LivePage(Page):
 
     def _started(self, session) -> None:
         self.session = session
+        self.app.refresh_status()
         if session.state == "error":
             self.banner.show_message(mask_url(session.error or "Could not start the camera."), "danger")
             self.stop(silent=True)
@@ -412,6 +515,8 @@ class LivePage(Page):
     def _set_running(self, running: bool) -> None:
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
+        self.f_start.setEnabled(not running)
+        self.f_stop.setEnabled(running)
         self.test_btn.setEnabled(not running)
         self.rescan_btn.setEnabled(not running and self.scan_worker is None)
         self.kind.setEnabled(not running)
@@ -461,6 +566,7 @@ class LivePage(Page):
         self.stats["inference"].set_value("—" if st["inference_ms"] is None else f"{st['inference_ms']:.0f}")
         self.stats["dropped"].set_value(str(st["dropped_frames"]))
         self.stats["redactions"].set_value(str(s.stats["redacted"]))
+        self.focus_stats.setText(f"{st['fps']:.1f} FPS  ·  {'—' if st['latency_ms'] is None else format(st['latency_ms'], '.0f')} ms  ·  {st['dropped_frames']} dropped")
         if st["state"] == "reconnecting":
             self._set_status("Reconnecting", "warn", "The stream dropped. Trying to reconnect…")
         elif st["state"] == "live":
@@ -555,10 +661,9 @@ class LivePage(Page):
         if self.pairing_worker is not None:
             return
         if self._pairing is not None:
-            if self.pairing_dialog is not None:
-                self.pairing_dialog.show()
-                self.pairing_dialog.raise_()
-                self.pairing_dialog.activateWindow()
+            if self.session is None:
+                self.kind.set_current("phone")
+            self._show_phone_pairing_dialog(self._pairing)
             return
         if self.session is not None:
             return
@@ -574,6 +679,15 @@ class LivePage(Page):
 
     def _phone_pairing_ready(self, pairing) -> None:
         self._pairing = pairing
+        self._show_phone_pairing_dialog(pairing)
+        self.pairing_timer.start()
+        self.pair_button.setText("Show Phone QR")
+        self.pair_button.setEnabled(True)
+        title, kind, detail = PAIRING_STATES["waiting_for_phone"]
+        self._set_status(title, kind, detail)
+        self._refresh_paired_devices()
+
+    def _show_phone_pairing_dialog(self, pairing) -> None:
         if self.pairing_dialog is None:
             self.pairing_dialog = PhonePairingDialog(pairing, self)
             self.pairing_dialog.regenerate.connect(self._regenerate_phone_pairing)
@@ -581,12 +695,8 @@ class LivePage(Page):
         else:
             self.pairing_dialog.set_pairing(pairing)
         self.pairing_dialog.show()
-        self.pairing_timer.start()
-        self.pair_button.setText("Show Phone QR")
-        self.pair_button.setEnabled(True)
-        title, kind, detail = PAIRING_STATES["waiting_for_phone"]
-        self._set_status(title, kind, detail)
-        self._refresh_paired_devices()
+        self.pairing_dialog.raise_()
+        self.pairing_dialog.activateWindow()
 
     def _phone_pairing_failed(self, message: str) -> None:
         self.pair_button.setEnabled(True)
@@ -764,6 +874,57 @@ class LivePage(Page):
             self.banner.show_message(f"Could not revoke the phone pairing: {exc}", "danger")
         self._refresh_paired_devices()
         self._set_status("Disconnected", "neutral", "The selected phone pairing was revoked.")
+
+    # ------------------------------------------------------------------ full view (layout only)
+    def _fit_canvas(self) -> None:
+        """Picture height follows the window: generous by default, as large as fits (controls still visible) in full view."""
+        vp = self.scroll.viewport().height()
+        if self._full:
+            self.canvas.setMinimumHeight(max(380, vp - (175 if self._fullscreen else 290)))
+            self.canvas.setMaximumHeight(16777215)
+        else:
+            self.canvas.setMinimumHeight(400)
+            self.canvas.setMaximumHeight(max(560, min(760, int(vp * 0.58))))
+
+    def set_full_view(self, on: bool, fullscreen: bool = False) -> None:
+        """Give the picture the whole page (and optionally the whole screen). The session itself is untouched."""
+        if on == self._full and (not on or fullscreen == self._fullscreen):
+            return
+        self._full, self._fullscreen = on, bool(on and fullscreen)
+        self.right_host.setVisible(not on)
+        for w in (*self.stats.values(), self.verify):
+            w.setVisible(not on)
+        header = []
+        fx._collect(self.header_row, header)
+        for w in header:
+            w.setVisible(not (on and self._fullscreen))
+        self.focus_bar.setVisible(on)
+        self.fullscreen_btn.setVisible(not on)
+        self.full_btn.setIcon(make_icon("shrink" if on else "expand", "#3D3A5C", 16))
+        self._label_buttons()
+        self._esc.setEnabled(on)
+        self.app.set_focus_window(self._fullscreen)
+        self._fit_canvas()
+        if on:
+            fx.fade_in(self.canvas, 260)
+
+    def _label_buttons(self) -> None:
+        """Icon-only on narrow windows (so nothing overflows), labelled when there is room."""
+        wide = self.width() >= 1500
+        self.full_btn.setText("Exit full view" if self._full else ("Full view" if wide else ""))
+        self.fullscreen_btn.setText("Fullscreen" if wide else "")
+        self.full_btn.setToolTip("Exit full view" if self._full else "Full view: hide the side panel and enlarge the picture")
+        self.fullscreen_btn.setToolTip("Fullscreen: fill the whole screen (Esc to exit)")
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._label_buttons()
+        self._fit_canvas()
+
+    def hideEvent(self, event) -> None:
+        if getattr(self, "_full", False):
+            self.set_full_view(False)
+        super().hideEvent(event)
 
     def on_show(self) -> None:
         self._refresh_verification()

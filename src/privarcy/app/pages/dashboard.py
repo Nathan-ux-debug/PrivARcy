@@ -4,11 +4,50 @@ from __future__ import annotations
 
 import time
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QFileDialog, QFrame, QHBoxLayout, QVBoxLayout, QWidget
+from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtWidgets import QFileDialog, QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
-from .. import theme
+from .. import fx, theme
+from ..icons import make_pixmap
 from ..widgets import Card, EmptyState, Page, Pill, StatusDot, button, clear_layout, hline, label
+
+
+class ClickableFrame(QFrame):
+    """A frame that behaves like a big button: hover highlight + clicked signal."""
+    clicked = pyqtSignal()
+
+    def __init__(self, name: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName(name)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setProperty("hot", False)
+
+    def _hot(self, on: bool) -> None:
+        self.setProperty("hot", on)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def enterEvent(self, e) -> None:
+        self._hot(True)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e) -> None:
+        self._hot(False)
+        super().leaveEvent(e)
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.LeftButton and self.rect().contains(e.pos()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(e)
+
+
+def icon_badge(name: str, size: int = 56, glyph: int = 28) -> QLabel:
+    badge = QLabel()
+    badge.setFixedSize(size, size)
+    badge.setAlignment(Qt.AlignCenter)
+    badge.setPixmap(make_pixmap(name, "#FFFFFF", glyph))
+    badge.setStyleSheet(f"background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #8A6CFF, stop:1 #5B3DF5); border-radius: {size // 3}px;")
+    return badge
 
 
 class DashboardPage(Page):
@@ -22,7 +61,7 @@ class DashboardPage(Page):
 
         hero = QVBoxLayout()
         hero.setSpacing(8)
-        hero.setContentsMargins(0, 26, 0, 4)
+        hero.setContentsMargins(0, 18, 0, 0)
         title = label("How do you want to protect privacy?", "HeroTitle")
         title.setAlignment(Qt.AlignCenter)
         sub = label("Detect and redact faces, ID and payment cards, screens, plates and sensitive text in recorded "
@@ -44,10 +83,9 @@ class DashboardPage(Page):
             self._realtime_body(), "Choose camera source", "camera", lambda: app.navigate("Live Camera")), 1)
         mode_host = QWidget()
         mode_host.setLayout(modes)
-        mode_host.setMaximumWidth(960)
-        self.body.addWidget(mode_host, alignment=Qt.AlignHCenter)
+        mode_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.body.addWidget(mode_host, 1)                  # the two mode cards take all spare height
         self.setAcceptDrops(True)
-        self.body.addSpacing(8)
 
         # lower panel: recent jobs | status
         panel = Card(padding=22)
@@ -90,34 +128,88 @@ class DashboardPage(Page):
         self.body.addStretch()
 
     # ------------------------------------------------------------------
-    def _mode_card(self, title: str, desc: str, body: QWidget, button_text: str, icon: str, callback) -> Card:
-        card = Card(padding=24)
-        card.add(label(title, "SectionTitle"))
-        card.add(label(desc, "Muted", wrap=True))
-        card.add(body)
-        card.add(button(button_text, "Primary", icon, callback=callback))
-        return card
+    def _mode_card(self, title: str, desc: str, body: QWidget, button_text: str, icon: str, callback) -> QWidget:
+        card = Card(padding=30)
+        card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)       # both mode cards share one (large) height
+        head = QHBoxLayout()
+        head.setSpacing(16)
+        head.addWidget(icon_badge(icon), 0, Qt.AlignTop)
+        text = QVBoxLayout()
+        text.setSpacing(4)
+        text.addWidget(label(title, "ModeTitle", wrap=True))
+        text.addWidget(label(desc, "ModeDesc", wrap=True))
+        head.addLayout(text, 1)
+        card.add(head)
+        card.layout.addSpacing(6)
+        card.add(body, 1)
+        big = button(button_text, "Primary", icon, callback=callback)
+        big.setMinimumHeight(46)
+        card.add(big)
+        fx.lift(card)                                                          # soft shadow that deepens on hover
+        holder = QWidget()                                                     # room around the card for its shadow
+        hl = QVBoxLayout(holder)
+        hl.setContentsMargins(8, 2, 8, 22)
+        hl.addWidget(card)
+        return holder
 
     def _offline_body(self) -> QWidget:
-        zone = QFrame()
-        zone.setStyleSheet(f"QFrame {{ border: 2px dashed {theme.ACCENT_BORDER}; border-radius: 12px; background: #FAF9FF; }}")
+        zone = ClickableFrame("DropZone")
+        zone.setMinimumHeight(210)
+        zone.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        zone.clicked.connect(self._browse)
         lay = QVBoxLayout(zone)
-        lay.setContentsMargins(18, 26, 18, 26)
-        text = label("Drop a video here, or browse\nMP4, MOV, AVI, MKV, M4V, WEBM, WMV", "Muted")
-        text.setAlignment(Qt.AlignCenter)
-        text.setStyleSheet("border: none; background: transparent;")
-        lay.addWidget(text)
+        lay.setContentsMargins(24, 24, 24, 24)
+        lay.setSpacing(8)
+        lay.addStretch(1)
+        ic = QLabel()
+        ic.setPixmap(make_pixmap("video", theme.ACCENT, 46))
+        ic.setAlignment(Qt.AlignCenter)
+        lay.addWidget(ic)
+        head = label("Drop a video here", "DropTitle")
+        head.setAlignment(Qt.AlignCenter)
+        lay.addWidget(head)
+        sub = label("or click to browse  ·  MP4, MOV, AVI, MKV, M4V, WEBM, WMV", "Muted", wrap=True)
+        sub.setAlignment(Qt.AlignCenter)
+        lay.addWidget(sub)
+        lay.addStretch(1)
         return zone
 
     def _realtime_body(self) -> QWidget:
         host = QWidget()
+        host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         row = QHBoxLayout(host)
-        row.setContentsMargins(0, 8, 0, 8)
-        row.setSpacing(8)
-        for text, kind in (("Built-in / USB", "ok"), ("Phone", "accent"), ("IP camera", "warn")):
-            row.addWidget(Pill(text, kind))
-        row.addStretch()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        for key, icon, title, desc in (("local", "camera", "Built-in / USB", "Webcam or capture card"),
+                                       ("phone", "phone", "Phone", "Use it as a camera over Wi-Fi"),
+                                       ("network", "network", "IP camera", "RTSP or HTTP stream")):
+            tile = ClickableFrame("SourceTile")
+            tile.setMinimumHeight(210)
+            tile.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            tile.clicked.connect(lambda k=key: self._open_live(k))
+            tl = QVBoxLayout(tile)
+            tl.setContentsMargins(8, 20, 8, 20)
+            tl.setSpacing(8)
+            tl.addStretch(1)
+            ic = QLabel()
+            ic.setPixmap(make_pixmap(icon, theme.ACCENT, 40))
+            ic.setAlignment(Qt.AlignCenter)
+            tl.addWidget(ic)
+            name = label(title, "TileTitle", wrap=True)
+            name.setAlignment(Qt.AlignCenter)
+            tl.addWidget(name)
+            sub = label(desc, "Faint", wrap=True)
+            sub.setAlignment(Qt.AlignCenter)
+            tl.addWidget(sub)
+            tl.addStretch(1)
+            row.addWidget(tile, 1)
         return host
+
+    def _open_live(self, kind: str) -> None:
+        live = self.app.pages.get("Live Camera")
+        if live is not None and hasattr(live, "kind"):
+            live.kind.set_current(kind)
+        self.app.navigate("Live Camera")
 
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls():

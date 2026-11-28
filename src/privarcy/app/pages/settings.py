@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PyQt5.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLineEdit, QSlider, QSpinBox, QVBoxLayout, QWidget
 from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLineEdit, QSlider, QSpinBox, QVBoxLayout, QWidget
 
 from .. import theme
 from ..widgets import Banner, Card, Page, Pill, StatusDot, button, clear_layout, human_bytes, label
@@ -79,15 +79,29 @@ class SettingsPage(Page):
         self.body.addWidget(cls)
         self.sections = {"classes": cls, "redaction": priv, "thresholds": pol}
 
+        # ---- detection models
+        models = Card("Detection models")
+        self.offline_model = QLineEdit()
+        models.add(row("Offline video and image model", self._model_picker(self.offline_model),
+                       "Used for recorded videos and still images. Weights load only when that workflow starts."))
+        self.realtime_model = QLineEdit()
+        models.add(row("Real-time camera model", self._model_picker(self.realtime_model),
+                       "Used for live camera sessions. Choose a smaller model for higher preview speed if needed."))
+        self.body.addWidget(models)
+        self.sections["models"] = models
+
         # ---- text / OCR
         ocr = Card("Sensitive text (OCR)")
         self.ocr_enabled = QCheckBox()
-        ocr.add(row("Read and redact sensitive text in videos", self.ocr_enabled))
-        self.ocr_model = QLineEdit()
-        self.ocr_model.setFixedWidth(260)
-        ocr.add(row("TrOCR model", self.ocr_model, "Downloaded once from Hugging Face on first use. Requires the 'transformers' package."))
+        ocr.add(row("Enable printed and handwritten text OCR", self.ocr_enabled))
+        self.printed_status = label("", "Muted", wrap=True)
+        ocr.add(self.printed_status)
+        self.handwritten_status = label("", "Muted", wrap=True)
+        ocr.add(self.handwritten_status)
         self.ocr_status = label("", "Muted", wrap=True)
         ocr.add(self.ocr_status)
+        ocr.add(label("Text detection: PaddleOCR when installed; otherwise the OpenCV line detector. "
+                      "Text regions are scanned across the frame, not only inside YOLO objects.", "Faint", wrap=True))
         self.body.addWidget(ocr)
 
         # ---- live
@@ -96,7 +110,7 @@ class SettingsPage(Page):
         self.interval.setRange(1, 10)
         live.add(row("Run detection every N frames", self.interval, "Higher = faster but boxes are held between detections. 1 = every frame."))
         self.live_ocr = QCheckBox()
-        live.add(row("Read sensitive text in live video", self.live_ocr, "Slow on CPU; off by default."))
+        live.add(row("Read sensitive text in live video", self.live_ocr, "OCR runs off the UI thread and may reduce preview FPS on CPU."))
         self.body.addWidget(live)
         self.sections["camera"] = live
 
@@ -121,16 +135,16 @@ class SettingsPage(Page):
         self.sys_box.setSpacing(8)
         self.sys_card.add(self.sys_box)
         self.body.addWidget(self.sys_card)
-        self.sections["engines"] = self.sys_card
+        self.sections["engines"] = models
 
         # ---- capabilities
         cap = Card("Capabilities and known limits")
         for text, kind, state in (
-            ("Signature detection", "neutral", "Unavailable — not a model class and not in project scope; handwriting is not detected."),
+            ("Signature detection", "neutral", "Unavailable — not a model class and not in project scope."),
             ("Moving / blurred faces", "warn", "Detected by YOLO; very small or heavily blurred faces can still be missed. Evaluate on your footage."),
             ("Recognising the same person", "warn", "HOG baseline: someone who leaves and returns may be listed as a new person. In Auto mode an unrecognised face is blurred (the safe side)."),
             ("Camera support", "warn", "USB/built-in cameras and phone or network cameras that offer RTSP or HTTP/MJPEG streams. Not every camera is compatible."),
-            ("Text outside document/screen/card regions", "neutral", "Not read — OCR runs only inside regions YOLO finds."),
+            ("Text outside YOLO regions", "neutral", "Scanned by the OCR text detector across each processed frame."),
             ("Model retraining from corrections", "neutral", "Not performed. Corrections only inform validated rule proposals."),
         ):
             r = QHBoxLayout()
@@ -147,6 +161,8 @@ class SettingsPage(Page):
     # --------------------------------------------------------------- load/save
     def _load(self) -> None:
         c = self.app.service.config
+        self.offline_model.setText(self.app.service.model_paths["offline"])
+        self.realtime_model.setText(self.app.service.model_paths["realtime"])
         self.method.setCurrentText(c.redaction_method)
         self.face_mode.setCurrentIndex(max(0, self.face_mode.findData(getattr(self.app, "default_face_mode", "auto"))))
         for key, cb in self.class_boxes.items():
@@ -156,16 +172,23 @@ class SettingsPage(Page):
         self.smooth.setValue(c.temporal_smoothing)
         self.smooth_val.setText(f"{c.temporal_smoothing} frames")
         self.ocr_enabled.setChecked(c.ocr_enabled)
-        self.ocr_model.setText(c.ocr_model)
         self.interval.setValue(c.detection_interval)
         self.live_ocr.setChecked(c.live_ocr_enabled)
 
     def save(self) -> None:
+        try:
+            offline_model = self.offline_model.text().strip()
+            realtime_model = self.realtime_model.text().strip()
+            self.app.service.configure_models(offline_model, realtime_model)
+        except ValueError as exc:
+            self.banner.show_message(str(exc), "danger")
+            return
+        self.app.settings.setValue("offline_model_path", offline_model)
+        self.app.settings.setValue("realtime_model_path", realtime_model)
         self.app.service.update_settings(
             redaction_method=self.method.currentText(), enabled_classes={k for k, cb in self.class_boxes.items() if cb.isChecked()},
             screen_policy=self.screen_policy.currentData(), hold_missed_detections=self.hold.isChecked(),
             temporal_smoothing=self.smooth.value(), ocr_enabled=self.ocr_enabled.isChecked(),
-            ocr_model=self.ocr_model.text().strip() or "microsoft/trocr-base-stage1",
             detection_interval=self.interval.value(), live_ocr_enabled=self.live_ocr.isChecked(),
         )
         self.app.default_face_mode = self.face_mode.currentData()
@@ -174,6 +197,23 @@ class SettingsPage(Page):
         self.app.settings_changed()
         self.banner.show_message("Settings saved.", "ok")
         self._status()
+
+    @staticmethod
+    def _model_picker(edit: QLineEdit) -> QWidget:
+        holder = QWidget()
+        layout = QHBoxLayout(holder)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(edit, 1)
+        layout.addWidget(button("Browse", "", callback=lambda: SettingsPage._browse_model(edit)))
+        return holder
+
+    @staticmethod
+    def _browse_model(edit: QLineEdit) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            edit, "Select detection model weights", edit.text(), "Model weights (*.pt);;All files (*)"
+        )
+        if path:
+            edit.setText(path)
 
     def focus_section(self, key: str) -> None:
         card = self.sections.get(key)
@@ -198,8 +238,33 @@ class SettingsPage(Page):
         svc = self.app.service
         diag = svc.diagnostics()
         ocr = diag["ocr"]
-        self.ocr_status.setText(("OCR ready." if ocr["available"] else "OCR unavailable: " + ocr["reason"]))
-        self.ocr_status.setStyleSheet(f"color: {theme.OK if ocr['available'] else theme.WARN};")
+        status = "disabled" if not svc.config.ocr_enabled else (
+            "ready" if ocr["loaded"] else "ready to load on first use" if ocr["available"] else "unavailable"
+        )
+        text_detector = ocr.get("text_detector", {})
+        detector_detail = text_detector.get("state", "unknown")
+        if text_detector.get("reason"):
+            detector_detail += f": {text_detector['reason']}"
+        self.ocr_status.setText(
+            f"OCR processing status: {status} · text detector: {diag['ocr']['localizer']} ({detector_detail})"
+            + (f" · {ocr['reason']}" if not ocr["available"] else "")
+        )
+        self.ocr_status.setStyleSheet(
+            f"color: {theme.OK if svc.config.ocr_enabled and ocr['available'] else theme.WARN};"
+        )
+        recognizers = ocr.get("recognizers", {})
+        for name, display, widget in (
+            ("printed", "Printed text recognition", self.printed_status),
+            ("handwritten", "Handwritten text recognition", self.handwritten_status),
+        ):
+            model = recognizers.get(name, {})
+            if model.get("loaded"):
+                model_state = "loaded"
+            elif model.get("error"):
+                model_state = "unavailable: " + model["error"]
+            else:
+                model_state = "loads on first use" if ocr["available"] else "unavailable"
+            widget.setText(f"{display}: {model_state} · {model.get('model', 'model status unavailable')}")
 
         clear_layout(self.storage_box)
         for k, v in diag["storage"].items():
@@ -214,8 +279,11 @@ class SettingsPage(Page):
 
         clear_layout(self.sys_box)
         det, fr, cv = diag["detector"], diag["face_recognition"], diag["opencv"]
+        offline_model, realtime_model = diag["models"]["offline"], diag["models"]["realtime"]
         lines = [
-            ("ok" if det["loaded"] else "danger", "YOLO detector", f"classes: {', '.join(det['classes'].values())} · device: {det['device']}"),
+            ("ok" if offline_model["loaded"] else "warn", "Offline YOLO", "loaded" if offline_model["loaded"] else "loads when an offline job starts"),
+            ("ok" if realtime_model["loaded"] else "warn", "Real-time YOLO", "loaded" if realtime_model["loaded"] else "loads when a camera session starts"),
+            ("ok" if det["loaded"] else "warn", "Offline detector classes", f"{', '.join(det['classes'].values()) or 'not loaded'} · device: {det['device']}"),
             ("ok" if ocr["available"] else "warn", "OCR", ocr["model"] + ("" if ocr["available"] else f" — {ocr['reason']}")),
             ("ok" if fr["loaded"] else "danger", "Face detection", ", ".join(fr["backends"]) or "none"),
             ("ok" if cv["has_cascade"] else "warn", "OpenCV", f"{cv['version']}  ·  Haar cascade {'available' if cv['has_cascade'] else 'NOT available (YOLO face boxes are used instead)'}"),

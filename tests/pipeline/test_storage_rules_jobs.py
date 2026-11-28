@@ -1,6 +1,7 @@
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import pytest
@@ -91,6 +92,35 @@ def test_confirm_applies_redaction_to_output_video(tmp_path):
     assert apply_review_redactions(item) == 10
     c = cv2.VideoCapture(res.output_path); f = c.read()[1]; c.release()
     assert f[60:110, 60:110].mean() < 20 and frames_in(res.output_path) == 10
+
+
+def test_process_video_preserves_redaction_method_from_supplied_config(tmp_path, monkeypatch):
+    import privarcy.pipeline.video_pipeline as video_pipeline
+
+    src = make_video(tmp_path / "in.mp4", 1)
+    methods = []
+
+    class CapturingEngine:
+        total_detections = total_flagged = total_redactions = 0
+        records = []
+
+        def __init__(self, _model, config, **_kwargs):
+            methods.append(config.redaction_method)
+
+        def process(self, frame, _frame_number, _fps):
+            return SimpleNamespace(frame=frame)
+
+        @staticmethod
+        def summary():
+            return {"ocr": {}}
+
+    monkeypatch.setattr(video_pipeline, "FrameEngine", CapturingEngine)
+    cfg = PipelineConfig(redaction_method="Pixelate", ocr_enabled=False)
+    VideoPipeline(model=FakeYolo([]), config=cfg).process_video(
+        src, tmp_path / "out.mp4", config=cfg,
+    )
+
+    assert methods == ["Pixelate"]
 
 
 # ------------------------------------------------------------------- storage

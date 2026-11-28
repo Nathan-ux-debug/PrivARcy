@@ -11,7 +11,7 @@ processing follow exactly the same rules:
       -> DecisionEngine: HIGH >= 0.80 auto-redact | MEDIUM 0.50-0.80 review |
          LOW < 0.50 never redacted on its own (counted as an uncertainty warning)
       -> face policy (auto / selected / every) with stable per-person identities
-      -> OCR text stage for document / screen / card regions
+      -> OCR text stage locates text across the full frame
       -> redaction (applied last, on a copy-free pass, so every read - YOLO,
          face identity, OCR, review crops - sees the ORIGINAL pixels)
 
@@ -34,10 +34,16 @@ import cv2
 import numpy as np
 
 from privarcy.decision import DecisionEngine, DecisionInput, DecisionThresholds, DecisionTier
+
 from .config import (
-    OCR_CONTEXT_CLASSES, PipelineConfig, box_iou, clamp_box, model_class_names, normalize_method, pad_box, union_box,
+    PipelineConfig,
+    box_iou,
+    clamp_box,
+    model_class_names,
+    normalize_method,
+    pad_box,
+    union_box,
 )
-from .magic import MagicTracker
 from .plan import EditPlan
 from .redact_ops import redact_mask, redact_region
 from .text_stage import TextRedactionStage, TextStats
@@ -81,14 +87,15 @@ class FrameEngine:
         review_dir: Optional[Path] = None,
         live: bool = False,
         text_stage: Optional[TextRedactionStage] = None,
+        max_new_ocr_lines_per_frame: Optional[int] = None,
     ) -> None:
         self.model = model
         self.config = config
         self.source_name = source_name
         self.face_policy = face_policy
         self.plan = plan
-        self.magic = MagicTracker(plan.magic, config.track_max_gap) if plan is not None and plan.magic else None
         self.live = live
+        self.max_new_ocr_lines_per_frame = max_new_ocr_lines_per_frame
         self.review_dir = Path(review_dir) if review_dir else None
         if self.review_dir and config.save_review_crops and not live:
             self.review_dir.mkdir(parents=True, exist_ok=True)
@@ -187,8 +194,7 @@ class FrameEngine:
         height, width = frame.shape[:2]
         out = FrameOutput(frame=frame, detection_ran=run_detection)
         ops: List[Tuple[Tuple[int, int, int, int], str]] = []   # (box, label)
-        ocr_candidates: List[Tuple[Tuple[int, int, int, int], str]] = []
-        ocr_ready = bool(self.text_stage is not None and self.text_stage.available)
+        ocr_ready = bool(run_detection and self.text_stage is not None and self.text_stage.available)
 
         if run_detection:
             self._run += 1
@@ -197,8 +203,6 @@ class FrameEngine:
 
             for index, det in enumerate(dets):
                 name, conf, box = det["name"], det["conf"], det["box"]
-                if name in OCR_CONTEXT_CLASSES:
-                    ocr_candidates.append((box, name))
                 if name == "document" or name not in cfg.enabled_classes:
                     continue
 
@@ -258,14 +262,8 @@ class FrameEngine:
                     ops.append((box, track["label"]))
                     out.held += 1
 
-        # --- user edits: Magic Blur masks + Manual Blur regions --------------------
+        # --- user edits: Manual Blur regions -----------------------------------
         mask_ops: List[np.ndarray] = []
-        if self.magic is not None:
-            if run_detection:
-                all_dets = getattr(self, "_last_dets", [])
-                mask_ops.extend(self.magic.update(frame, all_dets, self._run))
-            else:
-                mask_ops.extend(self.magic.current_masks())
         if self.plan is not None and self.plan.manual:
             seconds = frame_number / fps if fps > 0 else 0.0
             for region in self.plan.manual:
@@ -274,7 +272,9 @@ class FrameEngine:
                 x1, y1, x2, y2 = region.box(width, height)
                 if x2 <= x1 or y2 <= y1:
                     continue
-                if region.shape == "ellipse":
+                if region.freehand:
+                    mask_ops.append(region.mask(width, height))
+                elif region.shape == "ellipse":
                     m = np.zeros((height, width), np.uint8)
                     cv2.ellipse(m, ((x1 + x2) // 2, (y1 + y2) // 2), ((x2 - x1) // 2, (y2 - y1) // 2), 0, 0, 360, 255, -1)
                     mask_ops.append(m)
@@ -282,8 +282,8 @@ class FrameEngine:
                     ops.append(((x1, y1, x2, y2), "manual"))
 
         # --- OCR text stage (reads ORIGINAL pixels; before any redaction) ------
-        if run_detection and ocr_ready and ocr_candidates:
-            self._text_stage(frame, frame_number, fps, ocr_candidates, ops, out)
+        if run_detection and ocr_ready:
+            self._text_stage(frame, frame_number, fps, ops, out)
 
         # --- apply redactions last ------------------------------------------
         method = normalize_method(cfg.redaction_method)
@@ -400,39 +400,40 @@ class FrameEngine:
         record["status"] = "tracked_duplicate"
 
     # ------------------------------------------------------------------
-    def _text_stage(self, frame, frame_number, fps, candidates, ops, out: FrameOutput) -> None:
+    def _text_stage(self, frame, frame_number, fps, ops, out: FrameOutput) -> None:
         stage = self.text_stage
-        # OCR the largest regions first; ignore regions fully contained in an already-processed one.
-        done: List[Tuple[int, int, int, int]] = []
-        for region, source_class in sorted(candidates, key=lambda c: -((c[0][2] - c[0][0]) * (c[0][3] - c[0][1]))):
-            if any(r[0] <= region[0] and r[1] <= region[1] and r[2] >= region[2] and r[3] >= region[3] for r in done):
-                continue
-            done.append(region)
-            frame_id = f"{self.source_name}:{frame_number}:text"
-            findings = stage.process(frame, region, source_class, self._run, frame_id, stats=self.text_stats)
-            for finding in findings:
-                x1, y1, x2, y2 = clamp_box(finding.bbox, frame.shape[1], frame.shape[0])
-                if finding.tier == DecisionTier.AUTO_REDACT:
-                    ops.append(((x1, y1, x2, y2), "sensitive_text"))
-                    out.text_redactions += 1
-                    if finding.new:
-                        record = self._new_record("sensitive_text", finding.ocr_confidence, (x1, y1, x2, y2), frame_number, fps,
-                                                  f"{self.source_name}:{frame_number}:t{len(self.records)}")
-                        record.update({"status": "auto_redacted", "classification": ",".join(finding.patterns),
-                                       "category": "sensitive_text", "source_class": finding.source_class,
-                                       "ocr_patterns": finding.patterns, "ocr_text_length": finding.text_length,
-                                       "redact_bbox": [x1, y1, x2, y2]})
-                        self.records.append(record)
-                        out.records.append(record)
-                elif finding.tier == DecisionTier.FLAGGED and finding.new:
+        frame_id = f"{self.source_name}:{frame_number}:text"
+        full_frame = (0, 0, frame.shape[1], frame.shape[0])
+        max_new_lines = None if self.live else self.max_new_ocr_lines_per_frame
+        if not self.live and max_new_lines is None:
+            max_new_lines = frame.shape[0]
+        findings = stage.process(
+            frame, full_frame, "text", self._run, frame_id, stats=self.text_stats,
+            max_new_lines=max_new_lines,
+        )
+        for finding in findings:
+            x1, y1, x2, y2 = clamp_box(finding.bbox, frame.shape[1], frame.shape[0])
+            if finding.tier == DecisionTier.AUTO_REDACT:
+                ops.append(((x1, y1, x2, y2), "sensitive_text"))
+                out.text_redactions += 1
+                if finding.new:
                     record = self._new_record("sensitive_text", finding.ocr_confidence, (x1, y1, x2, y2), frame_number, fps,
                                               f"{self.source_name}:{frame_number}:t{len(self.records)}")
-                    record.update({"classification": ",".join(finding.patterns), "category": "sensitive_text",
-                                   "source_class": finding.source_class, "ocr_patterns": finding.patterns,
-                                   "ocr_text_length": finding.text_length, "redact_bbox": [x1, y1, x2, y2]})
-                    self._handle_review(record, "sensitive_text", (x1, y1, x2, y2), frame, frame_number, out)
+                    record.update({"status": "auto_redacted", "classification": ",".join(finding.patterns),
+                                   "category": "sensitive_text", "source_class": finding.source_class,
+                                   "ocr_patterns": finding.patterns, "ocr_text_length": finding.text_length,
+                                   "redact_bbox": [x1, y1, x2, y2]})
                     self.records.append(record)
                     out.records.append(record)
+            elif finding.tier == DecisionTier.FLAGGED and finding.new:
+                record = self._new_record("sensitive_text", finding.ocr_confidence, (x1, y1, x2, y2), frame_number, fps,
+                                          f"{self.source_name}:{frame_number}:t{len(self.records)}")
+                record.update({"classification": ",".join(finding.patterns), "category": "sensitive_text",
+                               "source_class": finding.source_class, "ocr_patterns": finding.patterns,
+                               "ocr_text_length": finding.text_length, "redact_bbox": [x1, y1, x2, y2]})
+                self._handle_review(record, "sensitive_text", (x1, y1, x2, y2), frame, frame_number, out)
+                self.records.append(record)
+                out.records.append(record)
 
     # ------------------------------------------------------------------
     def summary(self) -> dict:
@@ -447,8 +448,14 @@ class FrameEngine:
             "ocr": {
                 "enabled": bool(self.text_stage is not None),
                 "available": bool(self.text_stage is not None and self.text_stage.available),
+                "text_detector": (
+                    self.text_stage.localizer.detector_status if self.text_stage is not None else {}
+                ),
+                "frames_sent_to_ocr": ts.frames_sent_to_ocr,
                 "lines_found": ts.lines_found, "lines_read": ts.lines_read, "lines_cached": ts.lines_cached,
-                "lines_deferred": ts.lines_deferred, "uncertain_lines": ts.uncertain,
+                "lines_attempted": ts.lines_attempted, "lines_deferred": ts.lines_deferred,
+                "pii_matches": ts.pii_matches, "text_redactions": self.total_text_redactions,
+                "uncertain_lines": ts.uncertain,
                 "too_small": ts.too_small, "errors": ts.ocr_errors,
             },
         }
