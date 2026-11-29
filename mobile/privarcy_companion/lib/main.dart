@@ -247,146 +247,151 @@ class _SplashScene extends StatelessWidget {
       child: SafeArea(
         child: LayoutBuilder(
           builder: (context, constraints) {
-            final compact = constraints.maxHeight < 660;
-            return SingleChildScrollView(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(minHeight: constraints.maxHeight),
-                child: IntrinsicHeight(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      SizedBox(
-                        width: compact ? 250 : 280,
-                        height: compact ? 277 : 310,
-                        child: FittedBox(
-                          fit: BoxFit.contain,
-                          child: SizedBox(
-                            width: 280,
-                            height: 310,
-                            child: Stack(
-                              children: [
-                                Positioned.fill(
-                                  child: DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      color: const Color(0x06FFFFFF),
-                                      borderRadius: BorderRadius.circular(22),
-                                      border: Border.all(
-                                        color: const Color(0x1AFFFFFF),
-                                      ),
+            final availableWidth = max(0.0, constraints.maxWidth - 32);
+            final availableHeight = max(0.0, constraints.maxHeight - 24);
+            final scale = min(
+              1.0,
+              min(availableWidth / 360, availableHeight / 540),
+            ).clamp(0.1, 1.0).toDouble();
+            return Center(
+              child: SizedBox(
+                key: const ValueKey('splash-content'),
+                width: 360 * scale,
+                height: 540 * scale,
+                child: FittedBox(
+                  fit: BoxFit.contain,
+                  child: SizedBox(
+                    width: 360,
+                    height: 540,
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        SizedBox(
+                          width: 280,
+                          height: 310,
+                          child: Stack(
+                            children: [
+                              Positioned.fill(
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: const Color(0x06FFFFFF),
+                                    borderRadius: BorderRadius.circular(22),
+                                    border: Border.all(
+                                      color: const Color(0x1AFFFFFF),
                                     ),
                                   ),
                                 ),
-                                Positioned(
-                                  left: 35,
-                                  top: 41,
-                                  width: 210,
-                                  height: 228,
-                                  child: Opacity(
-                                    opacity: reveal,
-                                    child: Stack(
-                                      fit: StackFit.expand,
-                                      children: [
-                                        Image.asset(
-                                          'assets/privarcy-logo.png',
+                              ),
+                              Positioned(
+                                left: 35,
+                                top: 41,
+                                width: 210,
+                                height: 228,
+                                child: Opacity(
+                                  opacity: reveal,
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      Image.asset(
+                                        'assets/privarcy-logo.png',
+                                        fit: BoxFit.contain,
+                                      ),
+                                      Opacity(
+                                        opacity: redact,
+                                        child: Image.asset(
+                                          'assets/privarcy-logo-redacted.png',
                                           fit: BoxFit.contain,
                                         ),
-                                        Opacity(
-                                          opacity: redact,
-                                          child: Image.asset(
-                                            'assets/privarcy-logo-redacted.png',
-                                            fit: BoxFit.contain,
-                                          ),
-                                        ),
-                                      ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                              Positioned.fill(
+                                child: CustomPaint(
+                                  painter: _ViewfinderPainter(t),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 34),
+                        const Text(
+                          'PrivARcy',
+                          style: TextStyle(
+                            fontSize: 38,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 3,
+                            color: Colors.white,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          'COMPANION',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 6,
+                            color: Brand.lilac,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'Redacting what matters.',
+                          style: TextStyle(
+                            fontSize: 14,
+                            color: Color(0xFF9A95B8),
+                          ),
+                        ),
+                        const SizedBox(height: 34),
+                        SizedBox(
+                          width: 150,
+                          height: 3,
+                          child: Stack(
+                            children: [
+                              const Positioned.fill(
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: Color(0x1FFFFFFF),
+                                    borderRadius: BorderRadius.all(
+                                      Radius.circular(2),
                                     ),
                                   ),
                                 ),
-                                Positioned.fill(
-                                  child: CustomPaint(
-                                    painter: _ViewfinderPainter(t),
+                              ),
+                              Align(
+                                alignment: segment,
+                                child: Container(
+                                  width: 60,
+                                  height: 3,
+                                  decoration: const BoxDecoration(
+                                    gradient: LinearGradient(
+                                      colors: [
+                                        Color(0x007B5CFF),
+                                        Color(0xFFB8AEFF),
+                                        Color(0x004F8BFF),
+                                      ],
+                                    ),
+                                    borderRadius: BorderRadius.all(
+                                      Radius.circular(2),
+                                    ),
                                   ),
                                 ),
-                              ],
-                            ),
+                              ),
+                            ],
                           ),
                         ),
-                      ),
-                      SizedBox(height: compact ? 22 : 34),
-                      Text(
-                        'PrivARcy',
-                        style: TextStyle(
-                          fontSize: compact ? 34 : 38,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: compact ? 2.5 : 3,
-                          color: Colors.white,
+                        const SizedBox(height: 14),
+                        const Text(
+                          'Starting camera…',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Brand.lilac,
+                            fontFamily: 'monospace',
+                          ),
                         ),
-                      ),
-                      SizedBox(height: compact ? 4 : 6),
-                      const Text(
-                        'COMPANION',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 6,
-                          color: Brand.lilac,
-                        ),
-                      ),
-                      SizedBox(height: compact ? 8 : 12),
-                      const Text(
-                        'Redacting what matters.',
-                        style: TextStyle(
-                          fontSize: 14,
-                          color: Color(0xFF9A95B8),
-                        ),
-                      ),
-                      SizedBox(height: compact ? 22 : 34),
-                      SizedBox(
-                        width: 150,
-                        height: 3,
-                        child: Stack(
-                          children: [
-                            const Positioned.fill(
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: Color(0x1FFFFFFF),
-                                  borderRadius: BorderRadius.all(
-                                    Radius.circular(2),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Align(
-                              alignment: segment,
-                              child: Container(
-                                width: 60,
-                                height: 3,
-                                decoration: const BoxDecoration(
-                                  gradient: LinearGradient(
-                                    colors: [
-                                      Color(0x007B5CFF),
-                                      Color(0xFFB8AEFF),
-                                      Color(0x004F8BFF),
-                                    ],
-                                  ),
-                                  borderRadius: BorderRadius.all(
-                                    Radius.circular(2),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-                      const Text(
-                        'Starting camera…',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Brand.lilac,
-                          fontFamily: 'monospace',
-                        ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
