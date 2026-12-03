@@ -331,75 +331,76 @@ def run_live_replay(video_path: Path, label: str, seconds: float) -> dict:
     restorers = stage_times.install()
     profiler = cProfile.Profile()
     monitor = _Monitor()
-    service = None
     try:
         with _temporary_service(BackendService, "privarcy-live-perf-") as service:
-            source = cv2.VideoCapture(str(video_path))
-            if not source.isOpened():
+            try:
+                source = cv2.VideoCapture(str(video_path))
+                if not source.isOpened():
+                    source.release()
+                    raise RuntimeError("The selected replay video could not be opened.")
+                width = int(source.get(cv2.CAP_PROP_FRAME_WIDTH))
+                height = int(source.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                fps = float(source.get(cv2.CAP_PROP_FPS) or 30.0)
                 source.release()
-                raise RuntimeError("The selected replay video could not be opened.")
-            width = int(source.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(source.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            fps = float(source.get(cv2.CAP_PROP_FPS) or 30.0)
-            source.release()
 
-            class ReplayCapture:
-                def __init__(self, _source) -> None:
-                    self.capture = cv2.VideoCapture(str(video_path))
-                    self.started = time.perf_counter()
-                    self.frame_index = 0
+                class ReplayCapture:
+                    def __init__(self, _source) -> None:
+                        self.capture = cv2.VideoCapture(str(video_path))
+                        self.started = time.perf_counter()
+                        self.frame_index = 0
 
-                def read(self):
-                    due = self.started + self.frame_index / fps
-                    delay = due - time.perf_counter()
-                    if delay > 0:
-                        time.sleep(delay)
-                    ok, frame = self.capture.read()
-                    if not ok:
-                        self.capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    def read(self):
+                        due = self.started + self.frame_index / fps
+                        delay = due - time.perf_counter()
+                        if delay > 0:
+                            time.sleep(delay)
                         ok, frame = self.capture.read()
-                    if ok:
-                        self.frame_index += 1
-                    return ok, frame
+                        if not ok:
+                            self.capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                            ok, frame = self.capture.read()
+                        if ok:
+                            self.frame_index += 1
+                        return ok, frame
 
-                def __getattr__(self, name):
-                    return getattr(self.capture, name)
+                    def __getattr__(self, name):
+                        return getattr(self.capture, name)
 
-            monitor.start()
-            profiler.enable()
-            session = service.start_live(
-                0, width=width, height=height, fps=fps,
-                capture_factory=lambda source: ReplayCapture(source), record=True,
-            )
-            if not session.is_live:
-                raise RuntimeError(session.error or "The recorded live replay did not start.")
-            time.sleep(seconds)
-            status = session.status()
-            latencies = list(session._latencies)
-            processing = list(session._proc_times)
-            service.stop_live()
-            profiler.disable()
-            monitor.stop()
-            return {
-                "sample": label,
-                "width": width,
-                "height": height,
-                "source_fps": round(fps, 3),
-                "measured_seconds": seconds,
-                "frames_processed": status["frames"],
-                "processed_fps": round(status["fps"], 3),
-                "dropped_frames": status["dropped_frames"],
-                "masked_frames": status["masked_frames"],
-                "camera_to_redacted_frame_latency": _percentiles(latencies),
-                "processing_time_per_frame": _percentiles(processing),
-                "recording_write_ms_total": round(sum(stage_times.samples["encode_write"]) * 1000, 3),
-                "stages": stage_times.summary(status["frames"]),
-                "resources": monitor.result(),
-                "profile_top20": _profile_top20(profiler),
-            }
+                monitor.start()
+                profiler.enable()
+                session = service.start_live(
+                    0, width=width, height=height, fps=fps,
+                    capture_factory=lambda source: ReplayCapture(source), record=True,
+                )
+                if not session.is_live:
+                    raise RuntimeError(session.error or "The recorded live replay did not start.")
+                time.sleep(seconds)
+                status = session.status()
+                latencies = list(session._latencies)
+                processing = list(session._proc_times)
+                service.stop_live()
+                profiler.disable()
+                monitor.stop()
+                return {
+                    "sample": label,
+                    "width": width,
+                    "height": height,
+                    "source_fps": round(fps, 3),
+                    "measured_seconds": seconds,
+                    "frames_processed": status["frames"],
+                    "processed_fps": round(status["fps"], 3),
+                    "dropped_frames": status["dropped_frames"],
+                    "masked_frames": status["masked_frames"],
+                    "camera_to_redacted_frame_latency": _percentiles(latencies),
+                    "processing_time_per_frame": _percentiles(processing),
+                    "recording_write_ms_total": round(sum(stage_times.samples["encode_write"]) * 1000, 3),
+                    "stages": stage_times.summary(status["frames"]),
+                    "resources": monitor.result(),
+                    "profile_top20": _profile_top20(profiler),
+                }
+            finally:
+                if service.live_session is not None:
+                    service.stop_live()
     finally:
-        if service is not None and service.live_session is not None:
-            service.stop_live()
         monitor.stop() if monitor._thread.is_alive() else None
         profiler.disable()
         for restore in reversed(restorers):
