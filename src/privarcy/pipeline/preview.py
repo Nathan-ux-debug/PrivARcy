@@ -59,10 +59,14 @@ class RenderResult:
 
 
 class PreviewEngine:
-    def __init__(self, model, config: PipelineConfig, face_policy=None, review_dir=None) -> None:
+    def __init__(self, model, config: PipelineConfig, face_policy=None, review_dir=None, ocr_provider=None) -> None:
         self.config = config
         self.face_policy = face_policy
-        self.engine = FrameEngine(model, config, source_name="preview", face_policy=face_policy, review_dir=review_dir)
+        self.ocr_provider = ocr_provider
+        self.engine = FrameEngine(
+            model, config, source_name="preview", face_policy=face_policy,
+            ocr_provider=ocr_provider, review_dir=review_dir,
+        )
 
     def analyze(self, frame: np.ndarray, frame_number: int = 0) -> FrameAnalysis:
         analysis = FrameAnalysis(frame_number, frame.copy())
@@ -83,6 +87,10 @@ class PreviewEngine:
         ops: List[Tuple[int, int, int, int]] = []
         masks: List[np.ndarray] = []
 
+        ocr_ready = bool(
+            cfg.ocr_enabled
+            and (self.ocr_provider is None or self.ocr_provider.status().get("available", False))
+        )
         for obj in analysis.objects:
             if obj.name == "document" or obj.name not in cfg.enabled_classes:
                 continue
@@ -92,6 +100,8 @@ class PreviewEngine:
                 overlays.append(Overlay("face", box, obj.face_label or "Face", "blurred" if blur else "visible", obj.face_id))
                 if blur:
                     ops.append(box)
+            elif obj.name == "screen" and cfg.screen_policy == "ocr_only" and ocr_ready:
+                overlays.append(Overlay("object", box, "screen · OCR text only", "visible"))
             elif obj.conf >= cfg.auto_threshold_for(obj.name):
                 ops.append(box)
                 overlays.append(Overlay("object", box, obj.name.replace("_", " "), "blurred"))

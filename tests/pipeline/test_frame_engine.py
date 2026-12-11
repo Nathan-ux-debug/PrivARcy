@@ -153,3 +153,14 @@ def test_hog_default_threshold_is_not_discriminative_documented():
     e = FaceEmbedder()
     a, b = (e.embed((rs.rand(100, 100, 3) * 255).astype(np.uint8)) for _ in range(2))
     assert FaceMatcher._cosine_similarity(a, b) > 0.75
+
+
+def test_live_mode_caps_in_memory_records_without_leaking():
+    box = (50, 50, 120, 120)
+    model = FakeYolo([[("credit_card", 0.95, box)]] * 350)
+    eng = FrameEngine(model, cfg(), source_name="live-0", live=True)
+    frame = gradient_frame()
+    for idx in range(350):
+        eng.process(frame.copy(), idx + 1, 30.0)
+    assert eng.total_detections == 350
+    assert len(eng.records) <= eng._live_record_cap

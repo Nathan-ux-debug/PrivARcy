@@ -81,10 +81,11 @@ class TestModelLoading(unittest.TestCase):
             _make_detector(fake_model, iou_threshold=-0.1)
 
     def test_device_defaults_to_cpu_without_torch(self):
-        # torch is not installed in this environment, so auto-detect
-        # (device=None) must safely fall back to "cpu" rather than crash.
+        # When CUDA is unavailable, auto-detect (device=None) must safely fall back to "cpu".
+        from unittest.mock import patch
         fake_model = FakeYOLOModel()
-        detector = YOLODetector(model_path="fake.pt", device=None, _model_loader=lambda p: fake_model)
+        with patch("torch.cuda.is_available", return_value=False):
+            detector = YOLODetector(model_path="fake.pt", device=None, _model_loader=lambda p: fake_model)
         self.assertEqual(detector.device, "cpu")
 
 

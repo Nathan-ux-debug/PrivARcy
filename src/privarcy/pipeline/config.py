@@ -118,12 +118,16 @@ class PipelineConfig:
     track_max_gap: int = 5          # a track expires after 5 unmatched detection runs
     temporal_smoothing: int = 3     # EMA window (alpha = 2 / (n + 1))
     hold_missed_detections: bool = True   # keep redacting an auto-redacted track until it expires
+    max_track_drift_fraction: float = 0.12  # cap damped motion projection during brief dropouts
     cover_raw_box: bool = True      # redact union(raw, smoothed) so EMA lag can never expose a moving object
     box_padding: Dict[str, float] = field(default_factory=lambda: {"face": 0.10, "license_plate": 0.05})
 
     # --- detection ---------------------------------------------------------
     imgsz: int = 1280
     live_imgsz: int = 640
+    nms_iou_threshold: float = 0.45
+    device: Optional[str] = None    # None = auto (CUDA if available, else CPU); "cpu" forces CPU
+    use_fp16: bool = True           # FP16 half precision on CUDA GPUs (ignored on CPU)
     detection_interval: int = 1     # live: run YOLO every N frames (tracks are held in between)
     enabled_classes: Set[str] = field(default_factory=lambda: set(SENSITIVE_CLASSES))
     redaction_method: str = "Blur"
@@ -138,10 +142,14 @@ class PipelineConfig:
     ocr_enabled: bool = True
     ocr_max_new_lines_per_frame: int = 4
     ocr_min_line_height: int = 8
+    ocr_batch_size: int = 8         # mini-batch size for GPU/CPU batched TrOCR reads
     # 'redact_all' : any detected screen is redacted (conservative default)
     # 'ocr_only'   : if OCR is available, redact only sensitive text lines on screens
     screen_policy: str = "redact_all"
-    live_ocr_enabled: bool = True
+    # Off by default in live camera to maintain 30 FPS; toggleable live and gated to
+    # text-bearing YOLO regions when enabled (with periodic fallback).
+    live_ocr_enabled: bool = False
+    live_ocr_full_frame_interval: int = 15
 
     # --- storage -----------------------------------------------------------
     save_review_crops: bool = True

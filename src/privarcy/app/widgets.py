@@ -185,9 +185,13 @@ class Banner(QFrame):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 9, 12, 9)
         self.text = QLabel()
+        self.text.setMinimumWidth(0)
+        self.text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.text.setWordWrap(True)
         self.text.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay.addWidget(self.text, 1)

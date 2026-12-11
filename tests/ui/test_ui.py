@@ -8,8 +8,18 @@ import os
 import tempfile
 import time
 from pathlib import Path
+
+os.environ.setdefault("PRIVARCY_ANIM", "0")
+os.environ.setdefault("PRIVARCY_SKIP_SPLASH", "1")
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+# Import torch BEFORE PyQt5 on Windows to avoid c10.dll initialisation errors
+# when CUDA PyTorch is installed in the test environment (mirrors privarcy.app.main).
+try:
+    import torch  # noqa: F401
+except Exception:
+    pass
 
 import cv2
 import pytest
@@ -66,6 +76,7 @@ def window(qapp, tmp_path_factory):
     model = FakeYolo([both] * 100000)
     service = BackendService(tmp / "data", model=model)
     service.update_settings(ocr_enabled=False, redaction_method="Solid Mask", detection_interval=1)
+    service.discover_cameras = lambda max_index=5: []   # never probe physical host cameras in offscreen UI tests
 
     class FakeLoader(QObject):
         loaded = pyqtSignal(object)
@@ -302,6 +313,8 @@ def test_legacy_every_face_default_is_migrated_to_auto(qapp, window, tmp_path):
 
     migrated.service = None
     migrated.close()
+    migrated.deleteLater()
+    pump(qapp, 0.05)
 
 
 def test_invalid_video_gives_clear_error(qapp, window, tmp_path):
@@ -321,6 +334,8 @@ def test_editor_preview_responds_instantly_to_every_option_without_new_inference
     assert page.scan_worker is not None and page._playing
     assert pump(qapp, until=lambda: page.analysis is not None, timeout=30), "scan + analysis did not finish"
     assert len(page.policy.book.identities()) == 2 and len(page._tiles) == 2
+    page._stop_play()
+    assert pump(qapp, until=lambda: page._analyze_worker is None, timeout=5)
     shot(window, "04_editor_auto")
     calls = window.model.calls
     def region_is_masked(box):
@@ -404,32 +419,6 @@ def test_processing_scrub_queues_analysis_without_showing_raw_frame(qapp, window
     page.close()
 
 
-def test_manual_blur_in_the_editor(qapp, window, tmp_path):
-    window.open_video(str(make_video(tmp_path / "manual.mp4", frames=3)))
-    page = window.pages["Video Processing"]
-    assert page._playing
-    page.tabs.set_current("manual")
-    page.canvas.mark_move_started.emit()
-    assert not page._playing
-    assert pump(qapp, until=lambda: page.analysis is not None, timeout=30), "manual preview did not load"
-    page._region_drawn(10, 10, 100, 40)
-    assert len(page.plan.manual) == 1 and page.stack.currentIndex() == 1
-    page.method.buttons["Pixelate"].click()
-    assert window.service.config.redaction_method == "Pixelate"
-    pixelated = page.preview.render(page.analysis, page.plan, 0.0).image
-    page.method.buttons["Blur"].click()
-    out = page.preview.render(page.analysis, page.plan, 0.0).image
-    assert not (pixelated == out).all()
-    assert (out[12:38, 12:98] != page.analysis.frame[12:38, 12:98]).any()
-    page.manual.undo()
-    assert not page.plan.manual
-    page.manual.tiles["brush"].setChecked(True)
-    page._stroke_drawn([(20, 20), (50, 25), (90, 30)])
-    assert len(page.plan.manual) == 1 and page.plan.manual[0].shape == "brush"
-    page.manual.undo()
-    page.tabs.set_current("auto")
-
-
 def test_processing_from_the_editor_respects_the_face_choice(qapp, window):
     page = window.pages["Video Processing"]
     page.mode.set_current("selected")
@@ -437,6 +426,8 @@ def test_processing_from_the_editor_respects_the_face_choice(qapp, window):
     page.policy.set_selected({ids[1]})
     page._refresh_faces()
     page.plan.manual.clear()
+    page._stop_play()
+    assert pump(qapp, until=lambda: page._analyze_worker is None, timeout=5)
     page.start()
     assert not page.start_btn.isEnabled() and page.cancel_btn.isEnabled()
     assert pump(qapp, until=lambda: page.worker is None, timeout=90)
@@ -470,6 +461,33 @@ def test_review_confirm_logs_and_updates_video(qapp, window):
     recs = window.service.list_corrections()
     assert recs[0].decision == "accepted" and recs[0].confidence > 0.6 and recs[0].bbox[2] > recs[0].bbox[0]
     assert window.service.overview()["pending_review"] == 0
+
+
+def test_manual_blur_in_the_editor(qapp, window, tmp_path):
+    window.open_video(str(make_video(tmp_path / "manual.mp4", frames=3)))
+    page = window.pages["Video Processing"]
+    assert page._playing
+    page.tabs.set_current("manual")
+    page.canvas.mark_move_started.emit()
+    assert not page._playing
+    assert pump(qapp, until=lambda: page.analysis is not None, timeout=30), "manual preview did not load"
+    page._region_drawn(10, 10, 100, 40)
+    assert len(page.plan.manual) == 1 and page.stack.currentIndex() == 1
+    page.method.buttons["Pixelate"].click()
+    assert window.service.config.redaction_method == "Pixelate"
+    pixelated = page.preview.render(page.analysis, page.plan, 0.0).image
+    page.method.buttons["Blur"].click()
+    out = page.preview.render(page.analysis, page.plan, 0.0).image
+    assert not (pixelated == out).all()
+    assert (out[12:38, 12:98] != page.analysis.frame[12:38, 12:98]).any()
+    page.manual.undo()
+    assert not page.plan.manual
+    page.manual.tiles["brush"].setChecked(True)
+    page._stroke_drawn([(20, 20), (50, 25), (90, 30)])
+    assert len(page.plan.manual) == 1 and page.plan.manual[0].shape == "brush"
+    page.manual.undo()
+    page.method.buttons["Solid Mask"].click()
+    page.tabs.set_current("auto")
 
 
 

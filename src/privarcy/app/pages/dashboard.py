@@ -62,15 +62,21 @@ class DashboardPage(Page):
         hero = QVBoxLayout()
         hero.setSpacing(8)
         hero.setContentsMargins(0, 18, 0, 0)
-        title = label("How do you want to protect privacy?", "HeroTitle")
+        title = label("How do you want to protect privacy?", "HeroTitle", wrap=True)
         title.setAlignment(Qt.AlignCenter)
+        title.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        sub_row = QHBoxLayout()
+        sub_row.setContentsMargins(0, 0, 0, 0)
+        sub_row.addStretch(1)
         sub = label("Detect and redact faces, ID and payment cards, screens, plates and sensitive text in recorded "
                     "video or a live camera. Everything runs locally.", "HeroSub", wrap=True)
         sub.setAlignment(Qt.AlignCenter)
-        sub.setFixedWidth(620)
-        sub.setMinimumHeight(46)
+        sub.setMaximumWidth(640)
+        sub.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        sub_row.addWidget(sub, 8)
+        sub_row.addStretch(1)
         hero.addWidget(title)
-        hero.addWidget(sub, alignment=Qt.AlignHCenter)
+        hero.addLayout(sub_row)
         self.body.addLayout(hero)
 
         modes = QHBoxLayout()
@@ -89,6 +95,8 @@ class DashboardPage(Page):
 
         # lower panel: recent jobs | status
         panel = Card(padding=22)
+        panel.setMinimumWidth(0)
+        panel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         cols = QHBoxLayout()
         cols.setSpacing(24)
         left = QVBoxLayout()
@@ -129,10 +137,11 @@ class DashboardPage(Page):
 
     # ------------------------------------------------------------------
     def _mode_card(self, title: str, desc: str, body: QWidget, button_text: str, icon: str, callback) -> QWidget:
-        card = Card(padding=30)
-        card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)       # both mode cards share one (large) height
+        card = Card(padding=22)
+        card.setMinimumWidth(0)
+        card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)       # both mode cards share one height and fit high-DPI widths
         head = QHBoxLayout()
-        head.setSpacing(16)
+        head.setSpacing(14)
         head.addWidget(icon_badge(icon), 0, Qt.AlignTop)
         text = QVBoxLayout()
         text.setSpacing(4)
@@ -147,25 +156,28 @@ class DashboardPage(Page):
         card.add(big)
         fx.lift(card)                                                          # soft shadow that deepens on hover
         holder = QWidget()                                                     # room around the card for its shadow
+        holder.setMinimumWidth(0)
+        holder.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         hl = QVBoxLayout(holder)
-        hl.setContentsMargins(8, 2, 8, 22)
+        hl.setContentsMargins(4, 2, 4, 22)
         hl.addWidget(card)
         return holder
 
     def _offline_body(self) -> QWidget:
         zone = ClickableFrame("DropZone")
+        zone.setMinimumWidth(0)
         zone.setMinimumHeight(210)
-        zone.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        zone.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         zone.clicked.connect(self._browse)
         lay = QVBoxLayout(zone)
-        lay.setContentsMargins(24, 24, 24, 24)
+        lay.setContentsMargins(20, 24, 20, 24)
         lay.setSpacing(8)
         lay.addStretch(1)
         ic = QLabel()
         ic.setPixmap(make_pixmap("video", theme.ACCENT, 46))
         ic.setAlignment(Qt.AlignCenter)
         lay.addWidget(ic)
-        head = label("Drop a video here", "DropTitle")
+        head = label("Drop a video here", "DropTitle", wrap=True)
         head.setAlignment(Qt.AlignCenter)
         lay.addWidget(head)
         sub = label("or click to browse  ·  MP4, MOV, AVI, MKV, M4V, WEBM, WMV", "Muted", wrap=True)
@@ -176,7 +188,8 @@ class DashboardPage(Page):
 
     def _realtime_body(self) -> QWidget:
         host = QWidget()
-        host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        host.setMinimumWidth(0)
+        host.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         row = QHBoxLayout(host)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)
@@ -184,8 +197,9 @@ class DashboardPage(Page):
                                        ("phone", "phone", "Phone", "Use it as a camera over Wi-Fi"),
                                        ("network", "network", "IP camera", "RTSP or HTTP stream")):
             tile = ClickableFrame("SourceTile")
+            tile.setMinimumWidth(0)
             tile.setMinimumHeight(210)
-            tile.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            tile.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
             tile.clicked.connect(lambda k=key: self._open_live(k))
             tl = QVBoxLayout(tile)
             tl.setContentsMargins(8, 20, 8, 20)
@@ -240,11 +254,11 @@ class DashboardPage(Page):
             rl.setContentsMargins(0, 9, 0, 9)
             col = QVBoxLayout()
             col.setSpacing(1)
-            name = label(job.source_name)
+            name = label(job.source_name, wrap=True)
             name.setStyleSheet("font-weight: 500;")
             col.addWidget(name)
             when = time.strftime("%b %d, %H:%M", time.localtime(job.created_at))
-            col.addWidget(label(f"{when}  ·  {job.frames_processed} frames  ·  {job.redactions} redactions", "Faint"))
+            col.addWidget(label(f"{when}  ·  {job.frames_processed} frames  ·  {job.redactions} redactions", "Faint", wrap=True))
             rl.addLayout(col, 1)
             rl.addWidget(Pill(job.status.capitalize(), theme.STATUS_KIND.get(job.status, "neutral")))
             self.jobs_box.addWidget(row)
@@ -253,10 +267,17 @@ class DashboardPage(Page):
         diag = svc.diagnostics()
         clear_layout(self.status_box)
         det, ocr, face, red = diag["detector"], diag["ocr"], diag["face_recognition"], diag["redaction"]
+        det_ready = det["loaded"] or det.get("realtime_loaded", False)
+        det_detail = f"{len(det['classes'])} classes · {det['device']}" if det["loaded"] else "loads on first use"
+        face_detail = (
+            ", ".join(b.replace("FaceDetector", "").replace("Yolo", "YOLO") or "Haar" for b in face["backends"])
+            if face["loaded"]
+            else "loads with detector"
+        )
         rows = [
-            ("YOLO detector", "ok" if det["loaded"] else "danger", f"{len(det['classes'])} classes · {det['device']}"),
+            ("YOLO detector", "ok" if det_ready else "neutral", det_detail),
             ("OCR (TrOCR)", "ok" if ocr["available"] else "warn", ("ready" if ocr["loaded"] else "loads on first use") if ocr["available"] else "unavailable"),
-            ("Face detection", "ok" if face["loaded"] else "danger", ", ".join(b.replace("FaceDetector", "").replace("Yolo", "YOLO") or "Haar" for b in face["backends"]) or "none"),
+            ("Face detection", "ok" if face["loaded"] else "neutral", face_detail),
             ("Redaction", "ok", red["active"]),
         ]
         for name, kind, detail in rows:
@@ -265,7 +286,9 @@ class DashboardPage(Page):
             r.addWidget(StatusDot(kind))
             r.addWidget(label(name))
             r.addStretch()
-            r.addWidget(label(detail, "Faint"))
+            detail_lbl = label(detail, "Faint", wrap=True)
+            detail_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            r.addWidget(detail_lbl)
             w = QWidget()
             w.setLayout(r)
             self.status_box.addWidget(w)

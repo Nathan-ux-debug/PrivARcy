@@ -7,6 +7,10 @@ import sys
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional
 
+# Avoid 4+ second Windows Media Foundation hardware transform probing when opening USB cameras.
+if sys.platform.startswith("win"):
+    os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
+
 import cv2
 
 from .security import mask_url, validate_stream_url, with_credentials
@@ -79,5 +83,13 @@ def open_capture(source: "CameraSource | int", opener: Optional[Callable] = None
         except Exception:
             pass
         return cap
-    backend = cv2.CAP_DSHOW if sys.platform.startswith("win") else 0
-    return cv2.VideoCapture(source.index, backend) if backend else cv2.VideoCapture(source.index)
+    if sys.platform.startswith("win"):
+        # Prefer Media Foundation (MSMF) on Windows: delivers full 30 FPS at 1280x720
+        # with MJPG, supports CAP_PROP_BUFFERSIZE=1, and exposes UVC zoom/autofocus.
+        # Fall back to DirectShow (DSHOW) if MSMF cannot open the device.
+        cap = cv2.VideoCapture(source.index, cv2.CAP_MSMF)
+        if cap.isOpened():
+            return cap
+        cap.release()
+        return cv2.VideoCapture(source.index, cv2.CAP_DSHOW)
+    return cv2.VideoCapture(source.index)

@@ -3,22 +3,35 @@
 from __future__ import annotations
 
 import importlib
+import os
 import socket
 import sys
 from typing import Callable, List, Optional
 
+if sys.platform.startswith("win"):
+    os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
+
 import cv2
+
+
+def _open_local_index(index: int):
+    if sys.platform.startswith("win"):
+        cap = cv2.VideoCapture(index, cv2.CAP_MSMF)
+        if cap.isOpened():
+            return cap
+        cap.release()
+        return cv2.VideoCapture(index, cv2.CAP_DSHOW)
+    return cv2.VideoCapture(index)
 
 
 def discover_local_cameras(max_index: int = 5, opener: Optional[Callable[[int], object]] = None) -> List[dict]:
     """Built-in and USB cameras that open AND deliver a frame. Names come from DirectShow when pygrabber exists."""
-    backend = cv2.CAP_DSHOW if sys.platform.startswith("win") else 0
     names: list = []
     try:
         names = importlib.import_module("pygrabber.dshow_graph").FilterGraph().get_input_devices()
     except Exception:
         pass
-    open_ = opener or (lambda i: cv2.VideoCapture(i, backend) if backend else cv2.VideoCapture(i))
+    open_ = opener or _open_local_index
     found = []
     for index in range(max_index):
         cap = None

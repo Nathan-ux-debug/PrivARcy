@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PyQt5.QtCore import Qt, QUrl
 from PyQt5.QtGui import QDesktopServices
-from PyQt5.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QMessageBox, QVBoxLayout
+from PyQt5.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QMessageBox, QSizePolicy, QVBoxLayout
 
 from privarcy.storage.manager import JobManifest
 
@@ -29,6 +29,8 @@ class HistoryPage(Page):
         actions.addStretch()
         self.body.addLayout(actions)
         self.card = Card(padding=8)
+        self.card.setMinimumWidth(0)
+        self.card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.box = QVBoxLayout()
         self.box.setSpacing(0)
         self.card.add(self.box)
@@ -50,6 +52,8 @@ class HistoryPage(Page):
         for job in jobs:
             row = QFrame()
             row.setObjectName("Row")
+            row.setMinimumWidth(0)
+            row.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             rl = QHBoxLayout(row)
             rl.setContentsMargins(12, 12, 12, 12)
             rl.setSpacing(12)
@@ -61,7 +65,7 @@ class HistoryPage(Page):
             rl.addWidget(check, alignment=Qt.AlignTop)
             col = QVBoxLayout()
             col.setSpacing(2)
-            nm = label(job.source_name)
+            nm = label(job.source_name, wrap=True)
             nm.setStyleSheet("font-weight: 500;")
             col.addWidget(nm)
             when = time.strftime("%b %d %Y, %H:%M", time.localtime(job.created_at))
@@ -72,7 +76,7 @@ class HistoryPage(Page):
             counts = f"{job.detections} detections · {job.redactions} redactions"
             if job.pending_review:
                 counts += f" · {job.pending_review} pending review"
-            col.addWidget(label(counts, "Muted"))
+            col.addWidget(label(counts, "Muted", wrap=True))
             if job.error:
                 col.addWidget(label(job.error, "Faint", wrap=True))
             for w in job.warnings[:2]:

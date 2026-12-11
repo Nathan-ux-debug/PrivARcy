@@ -26,8 +26,8 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import cv2
 import numpy as np
 
-MERGE_THRESHOLD = 0.55     # strict: link two sightings only when very similar
-SELECTED_THRESHOLD = 0.40   # loose: used only to avoid MISSING a person who must stay blurred
+MERGE_THRESHOLD = 0.95      # strict default (HOG baseline); deep embedders override via embedder.merge_threshold
+SELECTED_THRESHOLD = 0.85   # loose default (HOG baseline); deep embedders override via embedder.selected_threshold
 MIN_FACE_PX = 24            # smaller crops carry too little detail to identify anyone
 THUMB_SIZE = 96
 
@@ -63,6 +63,14 @@ class FaceBook:
         self.max_exemplars = max_exemplars
         self._identities: Dict[str, FaceIdentity] = {}
         self._lock = threading.RLock()
+
+    @property
+    def merge_threshold(self) -> float:
+        return float(getattr(self.embedder, "merge_threshold", MERGE_THRESHOLD))
+
+    @property
+    def selected_threshold(self) -> float:
+        return float(getattr(self.embedder, "selected_threshold", SELECTED_THRESHOLD))
 
     # ------------------------------------------------------------------ embedding
     def embed(self, frame: np.ndarray, box) -> Optional[Tuple[np.ndarray, np.ndarray]]:
@@ -132,9 +140,10 @@ class FaceBook:
             ident.thumb_area = area
             ident.thumbnail = cv2.resize(crop, (THUMB_SIZE, THUMB_SIZE), interpolation=cv2.INTER_AREA)
 
-    def link_or_create(self, embedding, crop, frame_number=0, threshold=MERGE_THRESHOLD) -> FaceIdentity:
+    def link_or_create(self, embedding, crop, frame_number=0, threshold=None) -> FaceIdentity:
+        cutoff = self.merge_threshold if threshold is None else threshold
         face_id, sim = self.best_match(embedding)
-        if face_id is not None and sim >= threshold:
+        if face_id is not None and sim >= cutoff:
             self.observe(face_id, embedding, crop, frame_number)
             return self._identities[face_id]
         return self.create(embedding, crop, frame_number)

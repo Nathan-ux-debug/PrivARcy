@@ -273,7 +273,7 @@ def test_app_starts_and_detects_faces_when_opencv_has_no_cascadeclassifier(tmp_p
     import cv2
     from privarcy.faces import FacePrivacyError, FaceDetector
     from privarcy.services.backend import BackendService
-    monkeypatch.delattr(cv2, "CascadeClassifier")
+    monkeypatch.delattr(cv2, "CascadeClassifier", raising=False)
     with pytest.raises(FacePrivacyError) as err:
         FaceDetector()
     assert "interpreter=" in str(err.value) and "cv2.__file__" in str(err.value)     # evidence-based message

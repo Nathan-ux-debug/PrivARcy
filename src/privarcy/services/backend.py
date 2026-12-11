@@ -18,17 +18,17 @@ import numpy as np
 
 from privarcy.capture import CameraSource, ProbeResult, build_phone_url, discover_local_cameras, local_ip_addresses, probe_source
 from privarcy.capture.phone_pairing import PhoneDeviceStore, PhonePairingIdentity, PhonePairingService
-from privarcy.faces import FaceBook, FaceEmbedder, FaceMode, FacePolicy, build_face_detector
+from privarcy.faces import AutoFaceEmbedder, FaceBook, FaceMode, FacePolicy, build_face_detector
 from privarcy.faces.scanner import FaceScan, scan_faces
 from privarcy.ocr.provider import OCRProvider
 from privarcy.paths import data_dir as default_data_dir, model_path as default_model_path
-from privarcy.pipeline.config import REDACTION_METHODS, PipelineConfig
+from privarcy.pipeline.config import REDACTION_METHODS, PipelineConfig, model_class_names, verify_class_map
 from privarcy.pipeline.frame_engine import FrameEngine, FrameOutput
 from privarcy.pipeline.job_runner import JobResult, JobRunner, probe_video
 from privarcy.pipeline.live_session import LiveSession
 from privarcy.pipeline.plan import EditPlan
 from privarcy.pipeline.preview import PreviewEngine
-from privarcy.pipeline.review_apply import apply_review_redactions
+from privarcy.pipeline.review_apply import apply_review_redactions, apply_review_redactions_batch
 from privarcy.pipeline.video_pipeline import VideoPipeline
 from privarcy.rules import RuleStore, evidence_from_log, propose_rules, validate_proposal
 from privarcy.storage import CorrectionLogDB, StorageManager
@@ -49,7 +49,7 @@ class BackendService:
         self._apply_active_rules()
 
         self.correction_db = CorrectionLogDB(self.storage.d4_path)
-        self.face_embedder = FaceEmbedder()
+        self.face_embedder = AutoFaceEmbedder()
         self.ocr_provider = OCRProvider()
 
         offline_model_path = default_model_path()
@@ -59,6 +59,7 @@ class BackendService:
             "realtime": str(realtime_model_path if realtime_model_path.is_file() else offline_model_path),
         }
         self._models = {"offline": model, "realtime": model} if model is not None else {}
+        self._realtime_class_map = verify_class_map(model_class_names(model)) if model is not None else verify_class_map({})
         self.pipeline = VideoPipeline(model=model, config=self.config, ocr_provider=self.ocr_provider,
                                       load_model=model is not None)
         if model is not None:
@@ -115,6 +116,8 @@ class BackendService:
                     self.face_detector = None
                     self.face_detector_notes = ["The offline model loads when you open a video."]
                     self.pipeline.face_detector = None
+                elif role == "realtime":
+                    self._realtime_class_map = verify_class_map({})
 
     def _get_model(self, role: str):
         models = getattr(self, "_models", None)
@@ -138,6 +141,10 @@ class BackendService:
             self.pipeline.set_model(model)
             self.face_detector, self.face_detector_notes = build_face_detector(model)
             self.pipeline.face_detector = self.face_detector
+        elif role == "realtime":
+            self._realtime_class_map = verify_class_map(model_class_names(model))
+            for warning in self._realtime_class_map["warnings"]:
+                logger.warning("Realtime class map: %s", warning)
         return model
 
     # ------------------------------------------------------------ diagnostics
@@ -154,6 +161,9 @@ class BackendService:
             "detector": {
                 "loaded": self.pipeline.model is not None, "device": device,
                 "classes": names["names"], "class_map_ok": names["ok"], "warnings": names["warnings"],
+                "realtime_loaded": self._models.get("realtime") is not None,
+                "realtime_classes": self._realtime_class_map["names"],
+                "realtime_class_map_ok": self._realtime_class_map["ok"],
             },
             "models": {
                 role: {"path": self.model_paths[role], "loaded": self._models.get(role) is not None}
@@ -268,13 +278,34 @@ class BackendService:
 
     def confirm_detection(self, item: dict, note: str = "") -> dict:
         """Confirm = 'yes, redact this'. Applies the redaction to the output video, then logs."""
-        frames = apply_review_redactions(item)
+        frames = apply_review_redactions(item, strength=self.config.redaction_strength)
         row = self._log_decision(item, "accepted", note)
         return {"frames_redacted": frames, "log_id": row}
 
     def reject_detection(self, item: dict, note: str = "") -> dict:
         """Reject = 'false positive, leave visible'. Logged; the video is untouched."""
         return {"log_id": self._log_decision(item, "rejected", note)}
+
+    def resolve_review_items(self, items: list[dict], decision: str, note: str = "") -> int:
+        """Resolve multiple review items efficiently (single video pass per output file for confirmed items)."""
+        if not items:
+            return 0
+        if decision == "confirmed":
+            apply_review_redactions_batch(items, strength=self.config.redaction_strength)
+        completed = 0
+        for item in items:
+            self._log_decision(item, "accepted" if decision == "confirmed" else "rejected", note)
+            job_id = item.get("job_id")
+            if job_id:
+                remaining = self.storage.set_review_status(job_id, item["id"], decision)
+                job = self.storage.load_job(job_id)
+                if job:
+                    job.pending_review = remaining
+                    self.storage.save_job(job)
+                if remaining == 0:
+                    self.storage.release_job_frames(job_id)
+            completed += 1
+        return completed
 
     def pending_review_items(self) -> list:
         """Every unresolved review item across jobs, newest job first."""
@@ -311,8 +342,22 @@ class BackendService:
             job.pending_review = 0
             self.storage.save_job(job)
 
-    def list_corrections(self, limit: int = 500) -> list:
-        return self.correction_db.get_decisions(limit=limit)
+    def list_corrections(
+        self,
+        limit: int = 500,
+        decision: Optional[str] = None,
+        detected_class: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> list:
+        return self.correction_db.get_decisions(
+            decision=decision, detected_class=detected_class, search=search, limit=limit
+        )
+
+    def update_correction_note(self, record_id: int, note: str) -> bool:
+        return self.correction_db.update_note(record_id, note)
+
+    def delete_corrections(self, record_ids: list[int]) -> int:
+        return self.correction_db.delete_decisions(record_ids)
 
     # ------------------------------------------------------------------- rules
     def rule_evidence(self):
@@ -365,7 +410,7 @@ class BackendService:
     def create_preview(self, face_policy: Optional[FacePolicy] = None) -> PreviewEngine:
         """Editor preview: analyse a frame once, re-render instantly when options change. Uses the live config object."""
         self._get_model("offline")
-        return PreviewEngine(self.pipeline.model, self.config, face_policy=face_policy)
+        return PreviewEngine(self.pipeline.model, self.config, face_policy=face_policy, ocr_provider=self.ocr_provider)
 
     # ------------------------------------------------------------------ cameras
     def discover_cameras(self, max_index: int = 5) -> list:
@@ -491,3 +536,7 @@ class BackendService:
         self.stop_phone_pairing(force=True)
         self._phone_pairing_identity = None
         self.cancel_job()
+        try:
+            self.correction_db.close()
+        except Exception:
+            pass

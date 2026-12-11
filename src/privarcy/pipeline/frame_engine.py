@@ -25,7 +25,9 @@ Differences from the previous inline loop, all privacy-motivated:
 
 from __future__ import annotations
 
+import inspect
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -73,6 +75,8 @@ class FrameOutput:
     detection_ran: bool = True
     boxes: List[Tuple[int, int, int, int, str]] = field(default_factory=list)  # for overlays/tests
     faces: List["FaceView"] = field(default_factory=list)   # every face seen this frame + whether it was blurred
+    yolo_ms: Optional[float] = None
+    mask_ms: Optional[float] = None
 
 
 class FrameEngine:
@@ -101,11 +105,25 @@ class FrameEngine:
             self.review_dir.mkdir(parents=True, exist_ok=True)
 
         self.names = model_class_names(model)
+        self._predict_params = self._inspect_predict_params(model)
+        self._uses_quantize = self._detect_ultralytics_quantize(model)
+        needs_device = bool(
+            config.device is not None
+            or "**kwargs" in self._predict_params
+            or "device" in self._predict_params
+        )
+        self._cuda_available = self._detect_cuda() if needs_device else False
+        self.device = self._resolve_device(config.device, self._cuda_available)
+        self.fp16_active = bool(config.use_fp16 and self.device.startswith("cuda"))
         self.tracks: List[dict] = []
         self.review_tracks: List[dict] = []
         self.records: List[dict] = []
+        self._track_seq = 0
+        self._record_seq = 0
         self._run = 0
         self._engines: Dict[str, DecisionEngine] = {}
+        self._last_dets: List[dict] = []
+        self._live_record_cap = 200
 
         use_ocr = config.ocr_enabled and (not live or config.live_ocr_enabled)
         self.text_stage = text_stage if text_stage is not None else (
@@ -120,6 +138,73 @@ class FrameEngine:
         self.total_text_redactions = 0
         self.low_confidence_totals: Dict[str, int] = {}
         self.text_stats = TextStats()
+
+    @staticmethod
+    def _inspect_predict_params(model) -> set:
+        predict = getattr(model, "predict", None)
+        if predict is None:
+            return set()
+        try:
+            sig = inspect.signature(predict)
+        except (TypeError, ValueError):
+            return set()
+        params = set(sig.parameters.keys())
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            params.add("**kwargs")
+        return params
+
+    @staticmethod
+    def _detect_ultralytics_quantize(model) -> bool:
+        """Ultralytics >=8.4 deprecated ``half=True`` in favour of ``quantize='fp16'``."""
+        mod = getattr(type(model), "__module__", "") or ""
+        if not mod.startswith("ultralytics"):
+            return False
+        try:
+            import ultralytics.cfg as ucfg
+            cfg_dict = getattr(ucfg, "DEFAULT_CFG_DICT", {})
+            return "quantize" in cfg_dict and "half" not in cfg_dict
+        except Exception:
+            return False
+
+    @staticmethod
+    def _detect_cuda() -> bool:
+        try:
+            import torch
+            return bool(torch.cuda.is_available())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _resolve_device(requested: Optional[str], cuda_available: bool) -> str:
+        if requested:
+            req = str(requested).strip()
+            if req.startswith("cuda") and not cuda_available:
+                logger.warning("Requested device '%s' but CUDA is unavailable; falling back to CPU.", req)
+                return "cpu"
+            return req
+        return "cuda:0" if cuda_available else "cpu"
+
+    @staticmethod
+    def _is_cuda_oom(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        return "out of memory" in msg or type(exc).__name__ == "OutOfMemoryError"
+
+    def _fallback_to_cpu(self, reason: BaseException) -> None:
+        logger.warning("CUDA inference error (%s); clearing cache and falling back to CPU.", reason)
+        self.device = "cpu"
+        self.fp16_active = False
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def _append_record(self, record: dict) -> None:
+        self._record_seq += 1
+        self.records.append(record)
+        if self.live and len(self.records) > self._live_record_cap:
+            del self.records[:-self._live_record_cap]
 
     # ------------------------------------------------------------------
     # decision helpers
@@ -149,7 +234,7 @@ class FrameEngine:
         return self.names.get(class_id, f"class_{class_id}")
 
     # ------------------------------------------------------------------
-    # tracking
+    # tracking (motion-aware EMA + conservative held-mask persistence)
     # ------------------------------------------------------------------
     def _expire_tracks(self) -> None:
         gap = self.config.track_max_gap
@@ -158,7 +243,42 @@ class FrameEngine:
         if self.text_stage is not None:
             self.text_stage.expire(self._run, gap)
 
-    def _smooth(self, label: str, box) -> dict:
+    @staticmethod
+    def _box_center(box) -> Tuple[float, float]:
+        return ((box[0] + box[2]) * 0.5, (box[1] + box[3]) * 0.5)
+
+    @staticmethod
+    def _box_area(box) -> float:
+        return max(1.0, float(box[2] - box[0]) * float(box[3] - box[1]))
+
+    @staticmethod
+    def _shift_box(box, dx: float, dy: float, width: int, height: int) -> Tuple[int, int, int, int]:
+        return clamp_box((box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy), width, height)
+
+    def _project_held_box(self, track: dict, width: int, height: int) -> Tuple[int, int, int, int]:
+        """Conservatively project a briefly missed track forward using damped velocity.
+
+        Drift is strictly capped to ``max_track_drift_fraction`` of frame size so a held
+        mask never wanders across the frame onto an unrelated object, and applies a slight
+        safety expansion (+2% per missed frame, max +8%) to avoid exposing moving edges.
+        """
+        missed = max(0, self._run - int(track.get("run", self._run)))
+        base_box = track["bbox"]
+        vx, vy = track.get("vel", (0.0, 0.0))
+        if missed > 0 and (abs(vx) > 0.5 or abs(vy) > 0.5):
+            # Geometric damping: 0.75 + 0.75^2 + ... keeps motion smooth and bounded.
+            damped = sum(0.75 ** step for step in range(1, missed + 1))
+            max_dx = width * float(getattr(self.config, "max_track_drift_fraction", 0.12))
+            max_dy = height * float(getattr(self.config, "max_track_drift_fraction", 0.12))
+            dx = max(-max_dx, min(max_dx, vx * damped))
+            dy = max(-max_dy, min(max_dy, vy * damped))
+            base_box = self._shift_box(base_box, dx, dy, width, height)
+        base_pad = float(self.config.box_padding.get(track["label"], 0.0))
+        extra_pad = min(0.08, 0.02 * missed) if missed > 0 else 0.0
+        return pad_box(base_box, base_pad + extra_pad, width, height)
+
+    def _smooth(self, label: str, box, width: int = 0, height: int = 0) -> dict:
+        # Pass 1: direct IoU match against same-class active tracks.
         best, best_iou = None, self.config.iou_threshold
         for track in self.tracks:
             if track["label"] != label or track["run"] >= self._run:
@@ -166,12 +286,51 @@ class FrameEngine:
             iou = box_iou(track["bbox"], box)
             if iou >= best_iou:
                 best, best_iou = track, iou
+
+        # Pass 2: conservative motion-predicted IoU match for fast camera/object movement.
+        if best is None and width > 0 and height > 0:
+            det_area = self._box_area(box)
+            motion_floor = max(0.28, self.config.iou_threshold * 0.6)
+            best_m_iou = motion_floor
+            for track in self.tracks:
+                if track["label"] != label or track["run"] >= self._run:
+                    continue
+                area_ratio = det_area / self._box_area(track["bbox"])
+                if area_ratio < 0.45 or area_ratio > 2.2:
+                    continue
+                pred_box = self._project_held_box(track, width, height)
+                iou = box_iou(pred_box, box)
+                if iou >= best_m_iou:
+                    best, best_m_iou = track, iou
+
         if best is None:
-            track = {"label": label, "bbox": tuple(box), "run": self._run, "auto": False}
+            self._track_seq += 1
+            track = {
+                "track_id": self._track_seq,
+                "label": label,
+                "bbox": tuple(box),
+                "raw_bbox": tuple(box),
+                "vel": (0.0, 0.0),
+                "hits": 1,
+                "run": self._run,
+                "auto": False,
+            }
             self.tracks.append(track)
             return track
+
+        dt_runs = max(1, self._run - best["run"])
+        prev_cx, prev_cy = self._box_center(best.get("raw_bbox", best["bbox"]))
+        cur_cx, cur_cy = self._box_center(box)
+        inst_vx = (cur_cx - prev_cx) / dt_runs
+        inst_vy = (cur_cy - prev_cy) / dt_runs
+        old_vx, old_vy = best.get("vel", (0.0, 0.0))
+        # Smooth velocity estimate (damp noise while preserving responsive tracking).
+        best["vel"] = (0.55 * old_vx + 0.45 * inst_vx, 0.55 * old_vy + 0.45 * inst_vy)
+
         alpha = 2.0 / (max(1, self.config.temporal_smoothing) + 1.0)
         best["bbox"] = tuple(int(round((1.0 - alpha) * p + alpha * c)) for p, c in zip(best["bbox"], box))
+        best["raw_bbox"] = tuple(box)
+        best["hits"] = int(best.get("hits", 1)) + 1
         best["run"] = self._run
         return best
 
@@ -206,13 +365,13 @@ class FrameEngine:
                 if name == "document" or name not in cfg.enabled_classes:
                     continue
 
-                track = self._smooth(name, box)
+                track = self._smooth(name, box, width, height)
                 smoothed = track["bbox"]
                 is_face_policy = bool(name == "face" and self.face_policy is not None)
                 screen_text_only = bool(name == "screen" and cfg.screen_policy == "ocr_only" and ocr_ready)
 
                 decision_reasons: List[str] = []
-                frame_id = f"{self.source_name}:{frame_number}:{len(self.records)}"
+                frame_id = f"{self.source_name}:{frame_number}:{self._record_seq}"
                 decision = self._engine_for(name).decide(
                     DecisionInput(frame_id=frame_id, bbox=tuple(float(v) for v in smoothed), detected_class=name,
                                   detection_confidence=conf)
@@ -244,7 +403,7 @@ class FrameEngine:
                 elif decision.tier == DecisionTier.FLAGGED:
                     self._handle_review(record, name, smoothed, frame, frame_number, out)
                 record["reasons"] = decision_reasons if is_face_policy else list(decision.reasons)
-                self.records.append(record)
+                self._append_record(record)
                 out.records.append(record)
                 out.boxes.append((*redact_box, record["status"]))
 
@@ -252,13 +411,13 @@ class FrameEngine:
             if cfg.hold_missed_detections:
                 for track in self.tracks:
                     if track["auto"] and track["run"] < self._run:
-                        box = pad_box(track["bbox"], cfg.box_padding.get(track["label"], 0.0), width, height)
+                        box = self._project_held_box(track, width, height)
                         ops.append((box, track["label"]))
                         out.held += 1
         else:
             for track in self.tracks:
                 if track["auto"]:
-                    box = pad_box(track["bbox"], cfg.box_padding.get(track["label"], 0.0), width, height)
+                    box = self._project_held_box(track, width, height)
                     ops.append((box, track["label"]))
                     out.held += 1
 
@@ -286,6 +445,7 @@ class FrameEngine:
             self._text_stage(frame, frame_number, fps, ops, out)
 
         # --- apply redactions last ------------------------------------------
+        t_mask0 = time.perf_counter()
         method = normalize_method(cfg.redaction_method)
         strength = cfg.redaction_strength
         for (x1, y1, x2, y2), _label in ops:
@@ -293,6 +453,7 @@ class FrameEngine:
                 redact_region(out.frame, x1, y1, x2, y2, method, strength)
         for mask in mask_ops:
             redact_mask(out.frame, mask, method, strength)
+        out.mask_ms = (time.perf_counter() - t_mask0) * 1000.0
         out.redactions = len(ops) + len(mask_ops)
 
         self.total_detections += out.detections
@@ -314,16 +475,51 @@ class FrameEngine:
         cfg = self.config
         imgsz = cfg.live_imgsz if self.live else cfg.imgsz
         floor = min(cfg.low_floor, cfg.review_min_confidence, cfg.face_min_confidence)
-        results = self.model.predict(source=frame, conf=floor, imgsz=imgsz, verbose=False)
+        kwargs = {"source": frame, "conf": floor, "imgsz": imgsz, "verbose": False}
+        accepts_any = "**kwargs" in self._predict_params
+        if accepts_any or "iou" in self._predict_params:
+            kwargs["iou"] = cfg.nms_iou_threshold
+        if accepts_any or "device" in self._predict_params:
+            kwargs["device"] = self.device
+        if self.fp16_active:
+            if self._uses_quantize:
+                kwargs["quantize"] = "fp16"
+            elif accepts_any or "half" in self._predict_params:
+                kwargs["half"] = True
+        t_yolo0 = time.perf_counter()
+        try:
+            results = self.model.predict(**kwargs)
+        except Exception as exc:
+            if self.device.startswith("cuda") and self._is_cuda_oom(exc):
+                self._fallback_to_cpu(exc)
+                if "device" in kwargs:
+                    kwargs["device"] = "cpu"
+                kwargs.pop("half", None)
+                kwargs.pop("quantize", None)
+                results = self.model.predict(**kwargs)
+            else:
+                raise
+        out.yolo_ms = (time.perf_counter() - t_yolo0) * 1000.0
         dets: List[dict] = []
         for result in results:
             boxes = getattr(result, "boxes", None)
-            if boxes is None:
+            if boxes is None or len(boxes) == 0:
                 continue
-            for box in boxes:
-                name = self._class_name(int(box.cls[0].item()), result)
-                conf = float(box.conf[0].item())
-                x1, y1, x2, y2 = clamp_box(box.xyxy[0].cpu().numpy(), width, height)
+            # Vectorized extraction for real Ultralytics Boxes objects; loop fallback for test doubles.
+            if hasattr(boxes, "xyxy") and hasattr(boxes, "conf") and hasattr(boxes, "cls"):
+                xyxy_arr = np.asarray(boxes.xyxy.cpu().numpy() if hasattr(boxes.xyxy, "cpu") else boxes.xyxy).reshape(-1, 4)
+                conf_arr = np.asarray(boxes.conf.cpu().numpy() if hasattr(boxes.conf, "cpu") else boxes.conf).reshape(-1)
+                cls_arr = np.asarray(boxes.cls.cpu().numpy() if hasattr(boxes.cls, "cpu") else boxes.cls).reshape(-1)
+                raw_iter = zip(cls_arr, conf_arr, xyxy_arr)
+            else:
+                raw_iter = (
+                    (box.cls[0].item(), box.conf[0].item(), box.xyxy[0].cpu().numpy())
+                    for box in boxes
+                )
+            for cls_id, conf_val, coords in raw_iter:
+                name = self._class_name(int(cls_id), result)
+                conf = float(conf_val)
+                x1, y1, x2, y2 = clamp_box(coords, width, height)
                 if x2 <= x1 or y2 <= y1:
                     continue
                 floor_for_class = cfg.face_min_confidence if (name == "face" and self.face_policy is not None) else cfg.review_min_confidence
@@ -352,7 +548,7 @@ class FrameEngine:
         }
 
     def _crop_path(self, frame_number: int) -> Path:
-        return self.review_dir / f"{frame_number}_{len(self.records)}.jpg"
+        return self.review_dir / f"{frame_number}_{self._record_seq}.jpg"
 
     def _handle_review(self, record, label, bbox, frame, frame_number, out: FrameOutput) -> None:
         """MEDIUM confidence: queue for human review, de-duplicating by track."""
@@ -378,11 +574,11 @@ class FrameEngine:
             if image:
                 record["image_path"] = image
             self.review_tracks.append({"label": label, "bbox": (x1, y1, x2, y2), "run": self._run,
-                                       "record_index": len(self.records)})
+                                       "record": record})
             out.flagged_new += 1
             return
 
-        review_record = self.records[track["record_index"]]
+        review_record = track["record"]
         review_record.setdefault("track_observations", []).append(
             {"frame": frame_number, "bbox": [x1, y1, x2, y2],
              "redact_bbox": list(record.get("redact_bbox", [x1, y1, x2, y2]))}
@@ -407,10 +603,38 @@ class FrameEngine:
         max_new_lines = None if self.live else self.max_new_ocr_lines_per_frame
         if not self.live and max_new_lines is None:
             max_new_lines = frame.shape[0]
-        findings = stage.process(
-            frame, full_frame, "text", self._run, frame_id, stats=self.text_stats,
-            max_new_lines=max_new_lines,
-        )
+        priority_regions = [
+            det["box"] for det in self._last_dets
+            if det["name"] in ("document", "screen", "id_card", "credit_card", "license_plate")
+        ]
+        if self.live:
+            # Avoid running expensive full-frame OCR on every live webcam frame:
+            # 1) If YOLO detected text-bearing objects, run OCR strictly inside those regions.
+            # 2) If none were detected, run full-frame OCR periodically (run 1, then every N runs)
+            #    and reuse cached sensitive boxes at zero cost in between.
+            if priority_regions:
+                findings = []
+                for idx, reg_box in enumerate(priority_regions):
+                    findings.extend(
+                        stage.process(
+                            frame, reg_box, "text", self._run, f"{frame_id}:{idx}",
+                            stats=self.text_stats, max_new_lines=max_new_lines,
+                        )
+                    )
+            else:
+                stride = max(1, int(getattr(self.config, "live_ocr_full_frame_interval", 15)))
+                if self._run == 1 or (self._run % stride == 0):
+                    findings = stage.process(
+                        frame, full_frame, "text", self._run, frame_id,
+                        stats=self.text_stats, max_new_lines=max_new_lines,
+                    )
+                else:
+                    findings = stage.cached_findings(self._run)
+        else:
+            findings = stage.process(
+                frame, full_frame, "text", self._run, frame_id, stats=self.text_stats,
+                max_new_lines=max_new_lines, priority_regions=priority_regions or None,
+            )
         for finding in findings:
             x1, y1, x2, y2 = clamp_box(finding.bbox, frame.shape[1], frame.shape[0])
             if finding.tier == DecisionTier.AUTO_REDACT:
@@ -418,21 +642,21 @@ class FrameEngine:
                 out.text_redactions += 1
                 if finding.new:
                     record = self._new_record("sensitive_text", finding.ocr_confidence, (x1, y1, x2, y2), frame_number, fps,
-                                              f"{self.source_name}:{frame_number}:t{len(self.records)}")
+                                              f"{self.source_name}:{frame_number}:t{self._record_seq}")
                     record.update({"status": "auto_redacted", "classification": ",".join(finding.patterns),
                                    "category": "sensitive_text", "source_class": finding.source_class,
                                    "ocr_patterns": finding.patterns, "ocr_text_length": finding.text_length,
                                    "redact_bbox": [x1, y1, x2, y2]})
-                    self.records.append(record)
+                    self._append_record(record)
                     out.records.append(record)
             elif finding.tier == DecisionTier.FLAGGED and finding.new:
                 record = self._new_record("sensitive_text", finding.ocr_confidence, (x1, y1, x2, y2), frame_number, fps,
-                                          f"{self.source_name}:{frame_number}:t{len(self.records)}")
+                                          f"{self.source_name}:{frame_number}:t{self._record_seq}")
                 record.update({"classification": ",".join(finding.patterns), "category": "sensitive_text",
                                "source_class": finding.source_class, "ocr_patterns": finding.patterns,
                                "ocr_text_length": finding.text_length, "redact_bbox": [x1, y1, x2, y2]})
                 self._handle_review(record, "sensitive_text", (x1, y1, x2, y2), frame, frame_number, out)
-                self.records.append(record)
+                self._append_record(record)
                 out.records.append(record)
 
     # ------------------------------------------------------------------

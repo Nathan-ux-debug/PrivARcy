@@ -302,7 +302,9 @@ def test_live_preview_expands_and_preserves_frame_aspect_ratio():
     assert page.canvas.sizePolicy().expandingDirections()
     assert page.canvas.height() > page.canvas.minimumHeight()
     assert page.canvas.parentWidget().height() >= page.canvas.height()
-    assert rect.width() / rect.height() == 4 / 3
+    import pytest
+
+    assert rect.width() / rect.height() == pytest.approx(4 / 3, rel=1e-6)
 
     page.resize(1100, 700)
     qapp.processEvents()

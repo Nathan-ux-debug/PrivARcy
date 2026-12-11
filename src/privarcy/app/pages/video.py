@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QToolButton,
@@ -50,19 +51,21 @@ from ..widgets import (
     label,
 )
 from ..workers import FuncWorker, ProcessingWorker, ScanWorker
+from privarcy.faces.scanner import CAPTURE_LOCK
 
 SENSITIVE = [("id_card", "ID card"), ("credit_card", "Payment card"), ("screen", "Screen"), ("license_plate", "License plate")]
 FACE_MODES = [("auto", "Auto"), ("selected", "Selected only")]
 
 
 def read_frame(path: str, index: int):
-    cap = cv2.VideoCapture(path)
-    try:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, index))
-        ok, frame = cap.read()
-        return frame if ok else None
-    finally:
-        cap.release()
+    with CAPTURE_LOCK:
+        cap = cv2.VideoCapture(path)
+        try:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, index))
+            ok, frame = cap.read()
+            return frame if ok else None
+        finally:
+            cap.release()
 
 
 class VideoPage(Page):
@@ -84,6 +87,10 @@ class VideoPage(Page):
         self.worker: Optional[ProcessingWorker] = None
         self.scan_worker: Optional[ScanWorker] = None
         self._analyze_worker: Optional[FuncWorker] = None
+        self._analyze_token = 0
+        self._retired_workers: list = []
+        self._preview_cap = None
+        self._preview_cap_path: Optional[str] = None
         self._cache: Dict[int, object] = {}
         self._tiles: Dict[str, FaceTile] = {}
         self._loading = False
@@ -135,6 +142,8 @@ class VideoPage(Page):
         left = QVBoxLayout()
         left.setSpacing(12)
         card = Card("")
+        card.setMinimumWidth(0)
+        card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.canvas = FrameCanvas("No video selected. Choose a video to begin.")
         self.canvas.setMinimumHeight(600)
         self.canvas.clicked.connect(self._canvas_clicked)
@@ -203,15 +212,21 @@ class VideoPage(Page):
         right = QVBoxLayout()
         right.setSpacing(12)
         self.tabs = Segmented([("auto", "Auto Blur"), ("manual", "Manual Blur")], "auto")
+        self.tabs.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.tabs.changed.connect(self._tab_changed)
         right.addWidget(self.tabs)
         self.stack = QStackedWidget()
+        self.stack.setMinimumWidth(0)
+        self.stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.stack.addWidget(self._build_auto())
         self.stack.addWidget(self._build_manual())
         right.addWidget(self.stack)
 
         style = Card("Blur style")
+        style.setMinimumWidth(0)
+        style.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.method = Segmented([("Blur", "Blur"), ("Pixelate", "Pixelate"), ("Solid Mask", "Solid mask")], "Blur")
+        self.method.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.method.changed.connect(self._options_changed)
         style.add(self.method)
         style.add(label("Strength", "Muted"))
@@ -289,6 +304,8 @@ class VideoPage(Page):
     def _build_run_card(self) -> QFrame:
         box = QFrame()
         box.setObjectName("Summary")
+        box.setMinimumWidth(0)
+        box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         lay = QVBoxLayout(box)
         lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(10)
@@ -397,6 +414,7 @@ class VideoPage(Page):
             self._set_status("Idle", "neutral", "Choose a valid video to begin.")
             return
         self.video_path, self.info = path, info
+        self._close_preview_cap()
         self.last_result = None
         self._follow_processing = True
         self._last_processing_frame = -1
@@ -417,7 +435,7 @@ class VideoPage(Page):
         self._autoplay_pending = True
         self.frame_index = 0
         self._update_time()
-        first = read_frame(path, 0)
+        first = self._read_preview_frame(0)
         self.canvas.set_frame(first)
         self._set_controls_enabled(True)
         for t in self.tiles.values():
@@ -440,6 +458,7 @@ class VideoPage(Page):
         self.rescan_btn.setEnabled(False)
         self.canvas.set_busy("People scan is running…")
         self.start_btn.setEnabled(False)
+        self._close_preview_cap()
         self.scan_worker = ScanWorker(self.app.service, self.video_path)
         self.scan_worker.progress.connect(lambda d, t: self.scan_bar.setValue(int(d / max(t, 1) * 100)))
         self.scan_worker.done.connect(self._scan_done)
@@ -528,6 +547,37 @@ class VideoPage(Page):
         self._load_frame()
 
     # ------------------------------------------------------------------ frame analysis
+    def _close_preview_cap(self) -> None:
+        if self._preview_cap is not None:
+            with CAPTURE_LOCK:
+                try:
+                    self._preview_cap.release()
+                except Exception:
+                    pass
+            self._preview_cap = None
+            self._preview_cap_path = None
+
+    def _read_preview_frame(self, index: int):
+        if not self.video_path:
+            return None
+        with CAPTURE_LOCK:
+            if self._preview_cap is None or self._preview_cap_path != self.video_path or not self._preview_cap.isOpened():
+                self._close_preview_cap()
+                self._preview_cap = cv2.VideoCapture(self.video_path)
+                self._preview_cap_path = self.video_path
+            self._preview_cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, index))
+            ok, frame = self._preview_cap.read()
+            if ok and frame is not None:
+                return frame
+        return read_frame(self.video_path, index)
+
+    def _retire_worker(self, worker) -> None:
+        if worker is None:
+            return
+        if worker.isRunning():
+            self._retired_workers.append(worker)
+            worker.finished.connect(lambda w=worker: self._retired_workers.remove(w) if w in self._retired_workers else None)
+
     def _load_frame(self) -> None:
         """Analyse the chosen frame once (slow: runs the detector) then render instantly."""
         if not self.video_path or self.preview is None:
@@ -535,6 +585,8 @@ class VideoPage(Page):
         if self.worker is not None and self._follow_processing:
             return
         if self.scan_worker is not None:
+            # Avoid holding a second long-lived FFmpeg VideoCapture while ScanWorker reads the file.
+            self._close_preview_cap()
             frame = read_frame(self.video_path, self.frame_index)
             if frame is None:
                 self._stop_play()
@@ -557,17 +609,22 @@ class VideoPage(Page):
             self.canvas.set_busy("Preparing a redacted preview…")
             self._request_processing_frame(self.frame_index)
             return
-        frame = read_frame(self.video_path, self.frame_index)
+        frame = self._read_preview_frame(self.frame_index)
         if frame is None:
             self._stop_play()
             return
         self.canvas.set_frame(frame)
         self.canvas.set_busy("Analysing frame…")
+        self._retire_worker(self._analyze_worker)
+        self._analyze_token += 1
+        token = self._analyze_token
         index, preview = self.frame_index, self.preview
-        self._analyze_worker = FuncWorker(preview.analyze, frame, index)
-        self._analyze_worker.done.connect(lambda a, i=index: self._analysis_ready(i, a))
-        self._analyze_worker.error.connect(self._analysis_failed)
-        self._analyze_worker.start()
+        worker = FuncWorker(preview.analyze, frame, index)
+        self._analyze_worker = worker
+        worker.done.connect(lambda a, i=index, t=token: t == self._analyze_token and self._analysis_ready(i, a))
+        worker.error.connect(lambda m, t=token: t == self._analyze_token and self._analysis_failed(m))
+        worker.finished.connect(lambda w=worker: setattr(self, "_analyze_worker", None) if self._analyze_worker is w else None)
+        worker.start()
 
     def _request_processing_frame(self, index: int) -> None:
         if self._frame_read_worker is not None:
@@ -975,7 +1032,12 @@ class VideoPage(Page):
         self._stop_play()
         self._starting_after_preview = False
         self._processing_preview_timer.stop()
+        self._close_preview_cap()
         for w in (self.worker, self.scan_worker):
             if w is not None:
                 w.cancel()
                 w.wait(5000)
+        for w in (self._analyze_worker, self._frame_read_worker, *list(self._retired_workers)):
+            if w is not None and w.isRunning():
+                w.wait(3000)
+        self._retired_workers.clear()

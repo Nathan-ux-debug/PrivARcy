@@ -62,6 +62,7 @@ class TextLocalizer:
         self._paddle = None
         self._paddle_attempted = False
         self._paddle_error: Optional[str] = None
+        self._paddle_failures = 0
         if model_path:
             try:
                 self._dnn = cv2.dnn_TextDetectionModel_DB(str(model_path))
@@ -130,8 +131,9 @@ class TextLocalizer:
         if self._paddle_attempted:
             return
         self._paddle_attempted = True
-        if tuple(map(int, python_version_tuple()[:2])) >= (3, 13):
-            self._paddle_error = "PaddleOCR 2.x is not supported on Python 3.13; using the OpenCV fallback."
+        py_ver = tuple(map(int, python_version_tuple()[:2]))
+        if py_ver >= (3, 13):
+            self._paddle_error = f"PaddleOCR 2.x is not supported on Python {py_ver[0]}.{py_ver[1]}; using the OpenCV fallback."
             return
         missing = [module for module in ("paddle", "paddleocr") if importlib.util.find_spec(module) is None]
         if missing:
@@ -162,10 +164,16 @@ class TextLocalizer:
             return None
         try:
             pages = self._paddle.ocr(image, det=True, rec=True, cls=False)
+            self._paddle_failures = 0
         except Exception as exc:
-            self._paddle_error = str(exc)
-            logger.warning("PaddleOCR text detection failed (%s); using OpenCV text localization.", exc)
-            self._paddle = None
+            self._paddle_failures += 1
+            logger.warning(
+                "PaddleOCR text detection failed (%d/3: %s); using OpenCV for this frame.",
+                self._paddle_failures, exc,
+            )
+            if self._paddle_failures >= 3:
+                self._paddle_error = str(exc)
+                self._paddle = None
             return None
 
         height, width = image.shape[:2]
@@ -263,7 +271,9 @@ class TextLocalizer:
         connected = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_w, 1)))
         connected = cv2.morphologyEx(connected, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 2)))
 
-        contours, _ = cv2.findContours(connected, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # Use RETR_LIST (not RETR_EXTERNAL) so text inside bordered cards, forms,
+        # documents, and screen bezels is not hidden by the surrounding outline.
+        contours, _ = cv2.findContours(connected, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         boxes: List[Tuple[int, int, int, int, float]] = []
         min_h = max(4, int(self.min_height * scale))
         for contour in contours:
@@ -278,9 +288,18 @@ class TextLocalizer:
                 continue
             boxes.append((x, y, x + w, y + h, min(1.0, density * 2.0)))
 
-        merged = self._merge_lines(boxes)
+        # Drop inner duplicate contours fully contained within a matching line box
+        # (from RETR_LIST returning both outer/inner edges of thick strokes).
+        deduped: List[Tuple[int, int, int, int, float]] = []
+        for box in sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True):
+            x1, y1, x2, y2, _ = box
+            if any(kx1 <= x1 + 2 and ky1 <= y1 + 2 and kx2 >= x2 - 2 and ky2 >= y2 - 2 for kx1, ky1, kx2, ky2, _ in deduped):
+                continue
+            deduped.append(box)
+
+        merged = self._merge_lines(deduped)
         regions: List[TextRegion] = []
-        pad_x, pad_y = 2, 2
+        pad_x, pad_y = 4, 4
         for x1, y1, x2, y2, score in merged:
             fx1 = int(max(0, (x1 - pad_x) / scale))
             fy1 = int(max(0, (y1 - pad_y) / scale))

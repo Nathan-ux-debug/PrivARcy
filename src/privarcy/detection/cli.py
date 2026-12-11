@@ -63,11 +63,10 @@ def _run_on_frames_dir(detector: YOLODetector, frames_dir: Path, output_dir: Pat
 
 def _run_on_video(detector: YOLODetector, video_path: str, fps: float, output_dir: Path) -> dict:
     try:
-        from frame_extraction import FrameExtractor
+        from privarcy.mlops.frame_extraction import FrameExtractor
     except ImportError as exc:
         raise RuntimeError(
-            "End-to-end --video mode requires the 'frame_extraction' package "
-            "to be installed / importable alongside yolo_detection."
+            "End-to-end --video mode requires 'privarcy.mlops.frame_extraction' to be importable."
         ) from exc
 
     output_dir.mkdir(parents=True, exist_ok=True)

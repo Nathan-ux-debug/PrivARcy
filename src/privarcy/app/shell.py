@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 
 from PyQt5.QtCore import QEasingCurve, QEvent, QSettings, QSize, Qt, QTimer, QUrl, QVariantAnimation
@@ -37,7 +38,7 @@ NAV = [
     ("Correction Log", "log"), ("History & Outputs", "history"),
 ]
 SIDEBAR_WIDTH = theme.SIDEBAR_WIDTH
-SPLASH_MIN_SECONDS = 7.4        # let the complete intro finish before revealing the workspace
+SPLASH_MIN_SECONDS = 1.8        # brief intro hold (click splash or set PRIVARCY_SKIP_SPLASH=1 to skip)
 ICON = 22
 SETTINGS_MENU = [("redaction", "settings", "Redaction Defaults"), ("classes", "target", "Detection Classes"),
                  ("thresholds", "settings", "Confidence Thresholds"), ("camera", "camera", "Camera Defaults"),
@@ -126,12 +127,28 @@ class MainWindow(QMainWindow):
         self.top_stack.setCurrentIndex(1)
 
     def _on_loaded(self, service) -> None:
-        """Hold the start-up scene for a moment so its animation can play, then reveal the app."""
-        remaining = SPLASH_MIN_SECONDS - (time.monotonic() - self._splash_t0) if fx.enabled() else 0.0
+        """Hold the start-up scene briefly so its animation can play, then reveal the app."""
+        skip = os.environ.get("PRIVARCY_SKIP_SPLASH", "").strip().lower() in ("1", "true", "yes")
+        remaining = 0.0 if skip else (SPLASH_MIN_SECONDS - (time.monotonic() - self._splash_t0) if fx.enabled() else 0.0)
         if remaining > 0.05 and self.top_stack.currentIndex() == 0 and self.isVisible():
-            QTimer.singleShot(int(remaining * 1000), lambda: self._reveal(service))
+            self._pending_service = service
+            self._splash_timer = QTimer(self)
+            self._splash_timer.setSingleShot(True)
+            self._splash_timer.timeout.connect(self._reveal_pending)
+            self._splash_timer.start(int(remaining * 1000))
+            self.splash.installEventFilter(self)
         else:
             self._reveal(service)
+
+    def _reveal_pending(self) -> None:
+        service = getattr(self, "_pending_service", None)
+        if service is None:
+            return
+        self._pending_service = None
+        timer = getattr(self, "_splash_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._reveal(service)
 
     def _reveal(self, service) -> None:
         self.service = service
@@ -334,6 +351,9 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ collapse
     def eventFilter(self, obj, event) -> bool:
+        if obj is getattr(self, "splash", None) and event.type() == QEvent.MouseButtonRelease:
+            self._reveal_pending()
+            return True
         if obj is getattr(self, "sidebar", None):
             if event.type() == QEvent.Enter and self.collapsed:
                 self.set_collapsed(False)

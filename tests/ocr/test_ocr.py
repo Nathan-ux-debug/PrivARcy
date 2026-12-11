@@ -76,8 +76,10 @@ class TestModelLoading(unittest.TestCase):
             TrOCREngine(model_name="fake", _loader=failing_loader)
 
     def test_device_defaults_to_cpu_without_torch(self):
-        engine = TrOCREngine(model_name="fake", device=None, _loader=_fake_loader())
-        self.assertEqual(engine.device, "cpu")  # torch isn't installed in this environment
+        from unittest.mock import patch
+        with patch("torch.cuda.is_available", return_value=False):
+            engine = TrOCREngine(model_name="fake", device=None, _loader=_fake_loader())
+        self.assertEqual(engine.device, "cpu")
 
     def test_explicit_device_respected(self):
         engine = TrOCREngine(model_name="fake", device="cpu", _loader=_fake_loader())
@@ -241,6 +243,48 @@ class TestTrOCRPairEngine(unittest.TestCase):
         self.assertEqual(result.text, PRINTED_MODEL)
         self.assertFalse(engine.status()["models"]["handwritten"]["loaded"])
         self.assertIn("weights unavailable", engine.status()["models"]["handwritten"]["error"])
+
+    def test_fast_cascade_skips_handwritten_when_printed_is_very_confident(self):
+        calls = []
+
+        class TrackingRecognizer:
+            def __init__(self, model_name):
+                self.model_name = model_name
+                self.device = "cpu"
+
+            def read_region(self, frame, bbox, frame_id=None, source_class=None):
+                calls.append(self.model_name)
+                return OCRResult(text="PRINTED TEXT", confidence=0.98, bbox=bbox)
+
+        engine = TrOCRPairEngine(device="cpu", _engine_factory=lambda model_name, device: TrackingRecognizer(model_name))
+        result = engine.read_region(_frame(), (5, 6, 70, 40))
+        self.assertEqual(result.text, "PRINTED TEXT")
+        self.assertEqual(calls, [PRINTED_MODEL])
+
+    def test_score_to_confidence_applies_softmax_to_non_torch_logit_vectors(self):
+        outputs = SimpleNamespace(scores=[[10.0, 0.0, -5.0], [1.0, 1.0]])
+        conf = TrOCREngine._score_to_confidence(outputs)
+        self.assertTrue(0.0 <= conf <= 1.0)
+        self.assertAlmostEqual(conf, (0.999954 + 0.5) / 2, places=3)
+
+    def test_paddle_transient_error_does_not_permanently_disable_detector(self):
+        class FlakyPaddle:
+            def __init__(self):
+                self.calls = 0
+
+            def ocr(self, image, det, rec, cls):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("transient glitch")
+                return [[[[[2, 3], [30, 3], [30, 16], [2, 16]], ("ok", 0.99)]]]
+
+        localizer = TextLocalizer()
+        localizer._paddle = FlakyPaddle()
+        localizer._paddle_attempted = True
+        localizer.locate(np.zeros((40, 60, 3), np.uint8))
+        self.assertIsNotNone(localizer._paddle)
+        regions = localizer.locate(np.zeros((40, 60, 3), np.uint8))
+        self.assertEqual(len(regions), 1)
 
 
 class FakeModelEngine:

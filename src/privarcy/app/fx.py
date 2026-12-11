@@ -49,7 +49,7 @@ def fade_in(widget: QWidget, ms: int = 240, delay: int = 0, slide: int = 0) -> N
     if delay > 0:
         timer = QTimer(widget)
         timer.setSingleShot(True)
-        timer.timeout.connect(anim.start)
+        timer.timeout.connect(lambda: _alive(widget) and _alive(anim) and anim.start())
         timer.start(delay)
     else:
         anim.start()
@@ -115,6 +115,8 @@ class HoverEffect(QObject):
         self._t = 0.0
 
     def _paint(self, t: float) -> None:
+        if not _alive(self.widget) or not _alive(self.effect):
+            return
         self._t = t
         blur = self.rest[0] + (self.hot[0] - self.rest[0]) * t
         dy = self.rest[1] + (self.hot[1] - self.rest[1]) * t
@@ -198,10 +200,14 @@ class SlidingHighlight(QFrame):
         b = self._target
         if b is None:
             return None
-        width = self.parentWidget().width() - self._ml - self._mr
+        parent = self.parentWidget()
+        if parent is None:
+            return None
+        width = parent.width() - self._ml - self._mr
         if width <= 0 or b.height() <= 0:
             return None
-        return QRect(self._ml, b.y(), width, b.height())
+        top_y = parent.mapFromGlobal(b.mapToGlobal(QPoint(0, 0))).y()
+        return QRect(self._ml, top_y, width, b.height())
 
     def sync(self, animate: bool = False) -> None:
         rect = self._rect()

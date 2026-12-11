@@ -97,6 +97,9 @@ class JobRunner:
                     prefix_output = output_path
             except Exception:
                 resume_path.unlink(missing_ok=True)
+        # Avoid silently overwriting an unrelated completed job's output video.
+        if prefix_output is None and output_path.exists():
+            output_path = outputs / f"{video_path.stem}_{job.job_id[:6]}_redacted.mp4"
         processing_output = output_path.with_name(f"{output_path.stem}_resume.mp4") if prefix_output else output_path
 
         job.status, job.output_path = "running", str(output_path)

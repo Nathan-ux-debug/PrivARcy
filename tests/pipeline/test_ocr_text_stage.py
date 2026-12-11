@@ -82,6 +82,15 @@ def test_localiser_finds_each_text_line_in_original_coordinates():
         assert best > 0.5, f"line not localised: {text!r} (best IoU {best:.2f})"
 
 
+def test_localiser_finds_text_inside_bordered_card_or_form():
+    frame = np.full((300, 600, 3), 240, np.uint8)
+    cv2.rectangle(frame, (40, 40), (560, 260), (255, 255, 255), -1)
+    cv2.rectangle(frame, (40, 40), (560, 260), (20, 20, 20), 2)
+    cv2.putText(frame, "Email: ada@example.com", (70, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (15, 15, 15), 2, cv2.LINE_AA)
+    regions = TextLocalizer(use_paddle=False).locate(frame)
+    assert any(r.bbox[0] >= 55 and r.bbox[2] <= 550 and r.bbox[1] >= 100 and r.bbox[3] <= 165 for r in regions)
+
+
 def test_localiser_empty_and_blank_inputs():
     assert TextLocalizer().locate(np.zeros((0, 0, 3), np.uint8)) == []
     assert TextLocalizer().locate(np.full((100, 200, 3), 128, np.uint8)) == []
@@ -356,3 +365,37 @@ def test_screen_policy_falls_back_to_redact_all_when_ocr_missing():
     eng = FrameEngine(FakeYolo([[("screen", 0.95, (10, 10, 100, 80))]]), cfg, ocr_provider=Off(None))
     out = eng.process(make_frame(), 1, 30.0)
     assert out.redactions == 1
+
+
+def test_pass_through_cache_invalidates_when_box_pixels_change():
+    class FixedBoxLocalizer:
+        min_height = 8
+
+        def locate(self, image, offset=(0, 0)):
+            return [TextRegion((20, 20, 260, 56), 1.0)]
+
+    class DynamicOCR:
+        def __init__(self):
+            self.reads = 0
+
+        def read_region(self, frame, bbox, frame_id=None, source_class=None):
+            self.reads += 1
+            text = "Hello world" if self.reads == 1 else "SSN: 123-45-6789"
+            return OCRResult(text=text, confidence=0.95, bbox=bbox)
+
+    ocr = DynamicOCR()
+    stage = TextRedactionStage(Provider(ocr), PipelineConfig(), localizer=FixedBoxLocalizer())
+    frame1 = np.full((100, 300, 3), 245, np.uint8)
+    cv2.putText(frame1, "Hello world", (24, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (20, 20, 20), 2)
+    frame2 = np.full((100, 300, 3), 245, np.uint8)
+    cv2.putText(frame2, "SSN: 123-45-6789", (24, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (20, 20, 20), 2)
+
+    assert stage.process(frame1, (0, 0, 300, 100), "text", 1, "f1") == []
+    assert ocr.reads == 1
+    # Identical frame hits cache
+    assert stage.process(frame1, (0, 0, 300, 100), "text", 2, "f2") == []
+    assert ocr.reads == 1
+    # Changed text pixels invalidate PASS_THROUGH cache and redact the new PII
+    findings = stage.process(frame2, (0, 0, 300, 100), "text", 3, "f3")
+    assert ocr.reads == 2
+    assert len(findings) == 1 and "ssn" in findings[0].patterns

@@ -13,9 +13,8 @@ license plates and (optionally) sensitive text, and blurs them. Everything runs 
 | **Face choices** | **Auto** (blur everyone unless you keep a person visible) or **Selected only**. People are tracked, so a choice holds for the whole video. See [docs/FACE_MODES.md](docs/FACE_MODES.md). |
 | **Manual Blur** | Draw rectangles, ellipses, brush strokes or lasso regions; hold the right mouse button and drag to move a region. The numbered drawings list scrolls, and clicking a region selects its entry. |
 | **Interface feedback** | Turn button-hover and click sounds on or off independently in Settings. |
-| **Magic Blur** | Click a detected object to blur its shape; it is followed through the video. |
 | **Live Camera** | Built-in/USB cameras, QR-paired Android/iPhone phone cameras, phone camera apps and network cameras (RTSP / HTTP). Redacted live video is saved when you stop the session. See [docs/CAMERAS.md](docs/CAMERAS.md). |
-| **Review Queue / Correction Log** | Uncertain detections (50-80 %) wait for you; every decision is recorded in a centralized history. |
+| **Review Queue / Correction Log** | Uncertain detections (50-80 %) wait for you; bulk confirmation applies redactions in a single pass per video. Every decision is searchable, editable, deletable, and exportable to CSV in the Correction Log. |
 
 ## Install and run
 
@@ -74,9 +73,8 @@ starts without loading detector weights; each model is loaded in the background 
 
 * The YOLO model has six classes (`id_card`, `document`, `screen`, `face`, `credit_card`, `license_plate`). It cannot detect
   "head", "full body" or "vehicle", so those are not offered.
-* Telling people apart uses a baseline HOG matcher, not deep face recognition. Someone who leaves and returns may be listed
-  twice. The design is safe-by-default: an unrecognised face is blurred in Auto mode. Details in [docs/FACE_MODES.md](docs/FACE_MODES.md).
-* Magic Blur works on objects the detector knows. For anything else, draw a Manual Blur region.
+* Telling people apart uses ArcFace (`DeepFaceEmbedder` via InsightFace) when installed, with a calibrated HOG fallback (`FaceEmbedder`). Someone who leaves and returns under HOG may be listed twice. The design is safe-by-default: an unrecognised face is blurred in Auto mode. Details in [docs/FACE_MODES.md](docs/FACE_MODES.md).
+* Manual Blur covers arbitrary objects or regions outside the detector's six classes (rectangles, ellipses, brush strokes, and lasso shapes with per-region time ranges).
 * Camera support depends on the camera: USB/built-in via the OS, traditional phone/network cameras via RTSP or HTTP/MJPEG, and Android/iPhone phone cameras via the native PrivARcy Companion app and local WebRTC. The existing browser pairing page remains available as a fallback. The companion app pins the local CA fingerprint encoded in the scanned QR code; users do not install a certificate manually. There is no automatic network-camera discovery (ONVIF).
 * Closing the desktop QR popup only hides it; the phone stream and redaction session continue. Use **Disconnect Phone** or **Stop** to end the session.
 * OCR scans text across each processed frame using PaddleOCR when installed, with an OpenCV fallback. It runs both `microsoft/trocr-base-printed` and `microsoft/trocr-base-handwritten` on each detected line and selects the higher-confidence reading. PII rules, not OCR confidence alone, trigger automatic text redaction. The OpenCV fallback is less reliable for handwriting and low-contrast text.

@@ -8,12 +8,17 @@ book who each face is, so "selected" stays selected for the whole video.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
 from typing import Callable, Dict, List, Optional
 
 import cv2
 
 from privarcy.pipeline.config import box_iou
 from .identity import MERGE_THRESHOLD, FaceBook, FaceIdentity
+
+# Serialise OpenCV/FFmpeg VideoCapture open/read/release calls across UI preview and
+# background scan threads to prevent native FFmpeg races on Windows (OpenCV 5.x).
+CAPTURE_LOCK = threading.RLock()
 
 
 @dataclass
@@ -32,12 +37,17 @@ class FaceScan:
 def scan_faces(video_path, detector, book: FaceBook, stride_seconds: float = 0.5, max_samples: int = 400,
                on_progress: Optional[Callable[[int, int], None]] = None, cancel: Optional[Callable[[], bool]] = None,
                link_iou: float = 0.3) -> FaceScan:
-    capture = cv2.VideoCapture(str(video_path))
-    if not capture.isOpened():
+    with CAPTURE_LOCK:
+        capture = cv2.VideoCapture(str(video_path))
+        opened = capture.isOpened()
+        if opened:
+            fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0) or 25.0
+            total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    if not opened:
+        with CAPTURE_LOCK:
+            capture.release()
         raise RuntimeError(f"Could not open the video: {video_path}")
     try:
-        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0) or 25.0
-        total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         stride = max(1, int(round(fps * stride_seconds)))
         if total and total / stride > max_samples:
             stride = max(1, int(total / max_samples))
@@ -50,10 +60,13 @@ def scan_faces(video_path, detector, book: FaceBook, stride_seconds: float = 0.5
                 scan.cancelled = True
                 break
             if frame_number % stride:
-                if not capture.grab():                                  # skip frames between samples cheaply
+                with CAPTURE_LOCK:
+                    grabbed = capture.grab()                          # skip frames between samples cheaply
+                if not grabbed:
                     break
             else:
-                ok, frame = capture.read()
+                with CAPTURE_LOCK:
+                    ok, frame = capture.read()
                 if not ok or frame is None:
                     break
                 current = _scan_frame(frame, frame_number, detector, book, previous, link_iou)
@@ -65,7 +78,8 @@ def scan_faces(video_path, detector, book: FaceBook, stride_seconds: float = 0.5
             frame_number += 1
         return scan
     finally:
-        capture.release()
+        with CAPTURE_LOCK:
+            capture.release()
 
 
 def _scan_frame(frame, frame_number, detector, book: FaceBook, previous, link_iou) -> List[tuple]:
@@ -84,7 +98,7 @@ def _scan_frame(frame, frame_number, detector, book: FaceBook, previous, link_io
                 face_id, best_iou = prev_id, iou
         if face_id is None:                                             # otherwise by appearance (conservative)
             cand, sim = book.best_match(embedding)
-            if cand is not None and cand not in used and sim >= MERGE_THRESHOLD:
+            if cand is not None and cand not in used and sim >= book.merge_threshold:
                 face_id = cand
         if face_id is None:
             face_id = book.create(embedding, crop, frame_number).face_id

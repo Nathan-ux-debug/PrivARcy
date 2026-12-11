@@ -6,7 +6,7 @@
 app/            PyQt5 interface (pages, canvas, flyouts, workers)         knows: services
 services/       BackendService  - the single facade                        knows: everything below
 pipeline/       FrameEngine, VideoPipeline, JobRunner, LiveSession,        knows: detection, decision, faces,
-                PreviewEngine, MagicTracker, EditPlan                       redaction, ocr, capture, storage
+                PreviewEngine, EditPlan, TextRedactionStage                 redaction, ocr, capture, storage
 faces/ capture/ detection/ decision/ redaction/ ocr/ rules/ storage/       leaf packages, independent of the UI
 ```
 

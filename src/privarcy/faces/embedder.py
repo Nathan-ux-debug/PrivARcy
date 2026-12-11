@@ -61,6 +61,8 @@ class FaceEmbedder:
     """Computes a HOG-based embedding vector for a cropped face image."""
 
     name = "HOG (fallback)"
+    merge_threshold = 0.95
+    selected_threshold = 0.85
 
     def embed(self, face_crop: np.ndarray) -> np.ndarray:
         """Return a 1-D, L2-normalized feature vector for one face crop.

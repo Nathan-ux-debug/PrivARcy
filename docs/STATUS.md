@@ -14,6 +14,5 @@
 
 ## Known limits
 * Head / full body / vehicle are not detector classes.
-* Person re-identification is a baseline (see FACE_MODES.md).
-* Magic Blur only for detector classes.
-* No ONVIF discovery, no QR pairing.
+* Person re-identification uses ArcFace (`DeepFaceEmbedder`) when InsightFace is installed, otherwise falls back to the HOG baseline (see `FACE_MODES.md`).
+* No ONVIF automatic network-camera discovery (QR pairing with the PrivARcy Companion app over local HTTPS/WebRTC is supported; see `CAMERAS.md`).

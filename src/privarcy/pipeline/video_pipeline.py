@@ -10,6 +10,9 @@ cancel / resume, and returns the same result dictionary as before (plus new
 from __future__ import annotations
 
 import logging
+import os
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -222,8 +225,13 @@ class VideoPipeline:
             capture.release()
             writer.release()
 
+        audio_preserved = False
+        if not cancelled and output_path.is_file():
+            audio_preserved = self._mux_original_audio(input_path, output_path)
+
         processing_time = time.time() - start_time
         summary = engine.summary()
+        summary["audio_preserved"] = audio_preserved
         result = {
             "input_path": str(input_path),
             "output_path": str(output_path),
@@ -248,6 +256,34 @@ class VideoPipeline:
         )
         self._log_ocr_summary(input_path.name, summary["ocr"], "cancelled" if cancelled else "completed")
         return result
+
+    @staticmethod
+    def _mux_original_audio(source_path: Path, video_path: Path) -> bool:
+        """Best-effort audio stream copy via ffmpeg when available; silently keeps video-only otherwise."""
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return False
+        tmp = video_path.with_name(f"{video_path.stem}.mux{video_path.suffix}")
+        cmd = [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-i", str(video_path),
+            "-i", str(source_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0?",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-shortest",
+            str(tmp),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+            if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                os.replace(tmp, video_path)
+                return True
+        except Exception as exc:
+            logger.debug("Optional ffmpeg audio mux skipped: %s", exc)
+        tmp.unlink(missing_ok=True)
+        return False
 
     @staticmethod
     def _log_ocr_summary(video_name: str, ocr: dict, outcome: str) -> None:

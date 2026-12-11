@@ -3,7 +3,17 @@
 from __future__ import annotations
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QComboBox, QFileDialog, QHBoxLayout, QLineEdit, QSlider, QSpinBox, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import (
+    QComboBox,
+    QFileDialog,
+    QHBoxLayout,
+    QLineEdit,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
 
 from .. import theme
 from ..sound_feedback import saved_sound_volume
@@ -12,11 +22,13 @@ from ..widgets import Banner, Card, Page, Pill, StatusDot, ToggleSwitch, button,
 
 def row(title: str, widget, hint: str = "") -> QWidget:
     w = QWidget()
+    w.setMinimumWidth(0)
+    w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
     lay = QHBoxLayout(w)
     lay.setContentsMargins(0, 4, 0, 4)
     col = QVBoxLayout()
     col.setSpacing(1)
-    col.addWidget(label(title))
+    col.addWidget(label(title, wrap=True))
     if hint:
         col.addWidget(label(hint, "Faint", wrap=True))
     lay.addLayout(col, 1)
@@ -44,10 +56,16 @@ class SettingsPage(Page):
         self.method.addItems(["Blur", "Pixelate", "Solid Mask"])
         priv.add(row("Default redaction style", self.method))
         self.face_mode = QComboBox()
+        self.face_mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.face_mode.setMinimumContentsLength(42)
+        self.face_mode.setMaximumWidth(520)
         self.face_mode.addItem("Auto blur: everyone, you keep chosen faces visible", "auto")
         self.face_mode.addItem("Blur selected faces only", "selected")
         priv.add(row("Default face mode", self.face_mode, "Used when you open a video or the live camera. You can change it on each screen."))
         self.screen_policy = QComboBox()
+        self.screen_policy.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.screen_policy.setMinimumContentsLength(42)
+        self.screen_policy.setMaximumWidth(520)
         self.screen_policy.addItem("Redact the whole screen (conservative)", "redact_all")
         self.screen_policy.addItem("Redact only sensitive text on screens (needs OCR)", "ocr_only")
         priv.add(row("Screens", self.screen_policy, "Text-only mode falls back to redacting the whole screen if OCR is unavailable."))
@@ -151,10 +169,10 @@ class SettingsPage(Page):
         for text, kind, state in (
             ("Signature detection", "neutral", "Unavailable — not a model class and not in project scope."),
             ("Moving / blurred faces", "warn", "Detected by YOLO; very small or heavily blurred faces can still be missed. Evaluate on your footage."),
-            ("Recognising the same person", "warn", "HOG baseline: someone who leaves and returns may be listed as a new person. In Auto mode an unrecognised face is blurred (the safe side)."),
+            ("Recognising the same person", "warn", "Uses ArcFace (InsightFace) when installed, with a HOG baseline fallback. In Auto mode an unrecognised face is blurred (the safe side)."),
             ("Camera support", "warn", "USB/built-in cameras and phone or network cameras that offer RTSP or HTTP/MJPEG streams. Not every camera is compatible."),
             ("Text outside YOLO regions", "neutral", "Scanned by the OCR text detector across each processed frame."),
-            ("Model retraining from corrections", "neutral", "Not performed. Corrections only inform validated rule proposals."),
+            ("Model retraining from corrections", "neutral", "Not performed automatically. Corrections are logged in SQLite for auditing and future evaluation."),
         ):
             r = QHBoxLayout()
             r.addWidget(Pill("limit" if kind == "warn" else "n/a", kind))
@@ -315,12 +333,17 @@ class SettingsPage(Page):
 
         clear_layout(self.storage_box)
         for k, v in diag["storage"].items():
-            self.storage_box.addWidget(label(f"{k}:  {v}", "Mono"))
+            mono = label(f"{k}:  {v}", "Mono", wrap=True)
+            mono.setMinimumWidth(0)
+            mono.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            self.storage_box.addWidget(mono)
         usage = svc.storage.d3_usage_bytes()
         r = QHBoxLayout()
         r.addWidget(label(f"Temporary frames (D3) in use: {human_bytes(usage)}. Deleted automatically after review or {svc.storage.d3_retention_days:.0f} days.", "Muted", wrap=True), 1)
         r.addWidget(button("Clear finished", "", callback=self._clear_d3))
         w = QWidget()
+        w.setMinimumWidth(0)
+        w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         w.setLayout(r)
         self.storage_box.addWidget(w)
 
@@ -332,7 +355,7 @@ class SettingsPage(Page):
             ("ok" if realtime_model["loaded"] else "warn", "Real-time YOLO", "loaded" if realtime_model["loaded"] else "loads when a camera session starts"),
             ("ok" if det["loaded"] else "warn", "Offline detector classes", f"{', '.join(det['classes'].values()) or 'not loaded'} · device: {det['device']}"),
             ("ok" if ocr["available"] else "warn", "OCR", ocr["model"] + ("" if ocr["available"] else f" — {ocr['reason']}")),
-            ("ok" if fr["loaded"] else "danger", "Face detection", ", ".join(fr["backends"]) or "none"),
+            ("ok" if fr["loaded"] else "neutral", "Face detection", (", ".join(fr["backends"]) if fr["loaded"] else "loads with detector") + f" · embedding: {fr.get('embedding', 'HOG')}"),
             ("ok" if cv["has_cascade"] else "warn", "OpenCV", f"{cv['version']}  ·  Haar cascade {'available' if cv['has_cascade'] else 'NOT available (YOLO face boxes are used instead)'}"),
             ("ok", "Rules", f"active version v{diag['rules']['active_version']}"),
         ]
@@ -342,6 +365,8 @@ class SettingsPage(Page):
             rr.addWidget(label(name))
             rr.addWidget(label(detail, "Faint", wrap=True), 1)
             holder = QWidget()
+            holder.setMinimumWidth(0)
+            holder.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             holder.setLayout(rr)
             self.sys_box.addWidget(holder)
         for w_ in det["warnings"] + fr["notes"]:

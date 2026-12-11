@@ -22,7 +22,6 @@ from PyQt5.QtWidgets import (
     QShortcut,
     QSizePolicy,
     QSpinBox,
-    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -37,13 +36,38 @@ from .. import fx
 from ..canvas import FrameCanvas
 from ..icons import make_pixmap
 from ..widgets import (
-    MAX_CONTENT_WIDTH, Banner, Card, FaceTile, Page, Pill, Segmented, StatTile, ToggleSwitch, bgr_to_pixmap, button,
-    clear_layout, label,
+    MAX_CONTENT_WIDTH, Banner, Card, FaceTile, Page, Pill, Segmented, StatTile, StatusDot, ToggleSwitch, bgr_to_pixmap,
+    button, clear_layout, label,
 )
 from ..workers import FuncWorker
 
 RESOLUTIONS = [("640 × 480", 640, 480), ("1280 × 720", 1280, 720), ("1920 × 1080", 1920, 1080)]
 FACE_MODES = [("auto", "Auto"), ("selected", "Selected only")]
+
+
+class _FitStack(QWidget):
+    """Panel switcher where hidden tabs contribute zero layout height."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self._lay.setSpacing(0)
+        self._pages: list[QWidget] = []
+        self._index = 0
+
+    def addWidget(self, widget: QWidget) -> int:
+        idx = len(self._pages)
+        self._pages.append(widget)
+        self._lay.addWidget(widget)
+        widget.setVisible(idx == self._index)
+        return idx
+
+    def setCurrentIndex(self, index: int) -> None:
+        self._index = index
+        for i, w in enumerate(self._pages):
+            w.setVisible(i == index)
+        self.updateGeometry()
 
 class LivePage(Page):
     def __init__(self, app) -> None:
@@ -59,9 +83,10 @@ class LivePage(Page):
         self.pairing_dialog: Optional[PhonePairingDialog] = None
         self._tiles: Dict[str, FaceTile] = {}
         self._tile_sig = None
+        self._last_frame_seq = 0
         self._device_refresh_tick = 0
         self.timer = QTimer(self)
-        self.timer.setInterval(40)
+        self.timer.setInterval(16)
         self.timer.timeout.connect(self._tick)
         self._status_tick = 0
         self.pairing_timer = QTimer(self)
@@ -77,6 +102,8 @@ class LivePage(Page):
         right = self._build_right()
         right.setContentsMargins(0, 0, 0, 0)
         self.right_host = QWidget()                      # wrapped so full view can hide the whole side panel at once
+        self.right_host.setMinimumWidth(0)
+        self.right_host.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.right_host.setLayout(right)
         cols.addWidget(self.right_host, 3)
         self.body.addLayout(cols)
@@ -90,6 +117,7 @@ class LivePage(Page):
         self._esc.setEnabled(False)
         self._label_buttons()
         self._set_running(False)
+        self._refresh_system_status()
         self._refresh_paired_devices()
         restored_pairing = getattr(self.app.service, "phone_pairing", None)
         if restored_pairing is not None:
@@ -101,11 +129,13 @@ class LivePage(Page):
     def _build_left(self) -> QVBoxLayout:
         left = QVBoxLayout()
         left.setSpacing(12)
+        self._left_layout = left
         card = Card("")
-        card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        card.setMinimumWidth(0)
+        card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.canvas = FrameCanvas("Camera is off")
         self.canvas.setMinimumHeight(400)
-        self.canvas.setMaximumHeight(560)
+        self.canvas.setMaximumHeight(520)
         self.canvas.clicked.connect(self._canvas_clicked)
         card.add(self.canvas, 1)
         row = QHBoxLayout()
@@ -119,6 +149,8 @@ class LivePage(Page):
         self.preview_card = card
         self.focus_bar = QFrame()
         self.focus_bar.setObjectName("FocusBar")
+        self.focus_bar.setMinimumWidth(0)
+        self.focus_bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         fb = QHBoxLayout(self.focus_bar)
         fb.setContentsMargins(12, 8, 12, 8)
         fb.setSpacing(10)
@@ -130,21 +162,55 @@ class LivePage(Page):
         fb.addWidget(self.focus_mode)
         fb.addStretch(1)
         self.focus_stats = label("", "Muted")
-        self.focus_stats.setMinimumWidth(280)
+        self.focus_stats.setMinimumWidth(0)
         self.focus_stats.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         fb.addWidget(self.focus_stats)
         self.focus_bar.hide()
         card.add(self.focus_bar)
-        left.addWidget(card, 1)
+        left.addWidget(card, 0)
         grid = QGridLayout()
-        grid.setSpacing(10)
-        self.stats = {k: StatTile(c) for k, c in (("fps", "FPS"), ("latency", "Latency (ms)"), ("inference", "Inference / frame (ms)"),
-                                                   ("dropped", "Dropped frames"), ("redactions", "Redactions"))}
+        grid.setSpacing(8)
+        self.stats = {k: StatTile(c) for k, c in (("fps", "FPS"), ("latency", "Latency (ms)"), ("inference", "Inference (ms)"),
+                                                   ("dropped", "Dropped"), ("redactions", "Redactions"))}
         for tile in self.stats.values():
             tile.caption_label.setWordWrap(True)
         for i, tile in enumerate(self.stats.values()):
-            grid.addWidget(tile, i // 2, i % 2)
+            grid.addWidget(tile, 0, i)
         left.addLayout(grid)
+        self.system_status_card = Card("Live system status")
+        self.system_status_card.setMinimumWidth(0)
+        self.system_status_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        status_grid = QGridLayout()
+        status_grid.setHorizontalSpacing(18)
+        status_grid.setVerticalSpacing(6)
+        self._status_rows: Dict[str, tuple] = {}
+        for idx, (key, title) in enumerate((
+            ("camera", "Camera & FOV"),
+            ("detection", "Detection & Model"),
+            ("gpu", "GPU / CUDA"),
+            ("ocr", "OCR"),
+            ("privacy", "Privacy & Masking"),
+            ("processing", "Processing"),
+        )):
+            r = QHBoxLayout()
+            r.setContentsMargins(0, 0, 0, 0)
+            r.setSpacing(8)
+            dot = StatusDot("neutral")
+            name_lbl = label(title)
+            val_lbl = label("Inactive", "Faint", wrap=True)
+            val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            val_lbl.setMinimumWidth(0)
+            r.addWidget(dot)
+            r.addWidget(name_lbl)
+            r.addWidget(val_lbl, 1)
+            row_w = QWidget()
+            row_w.setMinimumWidth(0)
+            row_w.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            row_w.setLayout(r)
+            status_grid.addWidget(row_w, idx // 2, idx % 2)
+            self._status_rows[key] = (dot, val_lbl)
+        self.system_status_card.add(status_grid)
+        left.addWidget(self.system_status_card)
         self.verify = Card("Verification on this computer")
         self.verify_text = label("", "Faint", wrap=True)
         self.verify.add(self.verify_text)
@@ -152,18 +218,22 @@ class LivePage(Page):
         self.open_rec_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.verify.add(self.open_rec_btn)
         left.addWidget(self.verify)
+        left.addStretch(1)
         return left
 
     def _build_right(self) -> QVBoxLayout:
         right = QVBoxLayout()
         right.setSpacing(12)
         src = Card("Camera source")
+        src.setMinimumWidth(0)
+        src.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.kind = Segmented([("local", "Built-in/USB"), ("phone", "Phone"), ("network", "IP camera")], "local")
         self.kind.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.kind.changed.connect(lambda k: self.source_stack.setCurrentIndex({"local": 0, "phone": 1, "network": 2}[k]))
-        self.kind.changed.connect(lambda k: self.pair_button.setVisible(k == "phone"))
+        self.kind.changed.connect(self._source_kind_changed)
         src.add(self.kind)
-        self.source_stack = QStackedWidget()
+        self.source_stack = _FitStack()
+        self.source_stack.setMinimumWidth(0)
+        self.source_stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.source_stack.addWidget(self._build_local())
         self.source_stack.addWidget(self._build_phone())
         self.source_stack.addWidget(self._build_network())
@@ -216,15 +286,30 @@ class LivePage(Page):
         faces.add(self.no_faces)
         right.addWidget(faces)
 
-        opts = Card("Safeguards")
-        self.ocr_box = ToggleSwitch("Read text (OCR): slow")
+        opts = Card("Safeguards & Masking")
+        opts.setMinimumWidth(0)
+        opts.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        cur_method = getattr(getattr(self.app.service, "config", None), "redaction_method", "Blur") or "Blur"
+        if cur_method not in ("Blur", "Pixelate", "Solid Mask"):
+            cur_method = "Blur"
+        self.mask_mode = Segmented([("Blur", "Blur"), ("Pixelate", "Pixelate"), ("Solid Mask", "Solid")], cur_method)
+        self.mask_mode.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.mask_mode.changed.connect(self._mask_method_changed)
+        opts.add(self.mask_mode)
+        self.ocr_box = ToggleSwitch("Read text (OCR): slower")
         self.ocr_box.setChecked(self.app.service.config.live_ocr_enabled)
-        self.ocr_box.toggled.connect(lambda v: self.app.service.update_settings(live_ocr_enabled=v))
+        self.ocr_box.toggled.connect(self._ocr_toggled)
         opts.add(self.ocr_box)
         opts.add(label("If detection fails, the frame is replaced by black, never shown unredacted. Dropped frames are counted. "
                        "Network cameras reconnect automatically a few times before the session stops.", "Faint", wrap=True))
         right.addWidget(opts)
+        right.addStretch(1)
         return right
+
+    def _source_kind_changed(self, kind: str) -> None:
+        idx = {"local": 0, "phone": 1, "network": 2}[kind]
+        self.source_stack.setCurrentIndex(idx)
+        self.pair_button.setVisible(kind == "phone")
 
     def _build_local(self) -> QWidget:
         w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(0, 8, 0, 0); lay.setSpacing(8)
@@ -235,6 +320,7 @@ class LivePage(Page):
         self.res_combo = QComboBox()
         for text, *_ in RESOLUTIONS:
             self.res_combo.addItem(text)
+        self.res_combo.setCurrentIndex(1)               # default to 1280 x 720 HD
         self.rescan_btn = button("", "", "refresh", callback=self.scan)
         self.rescan_btn.setToolTip("Refresh the camera list")
         row.addWidget(self.camera_combo, 1); row.addWidget(self.rescan_btn)
@@ -248,6 +334,8 @@ class LivePage(Page):
         w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(0, 8, 0, 0); lay.setSpacing(10)
         card = QFrame()
         card.setObjectName("PhonePairingCard")
+        card.setMinimumWidth(0)
+        card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         phone_lay = QVBoxLayout(card)
         phone_lay.setContentsMargins(16, 16, 16, 16)
         phone_lay.setSpacing(12)
@@ -261,7 +349,7 @@ class LivePage(Page):
         head.addWidget(badge, 0, Qt.AlignTop)
         text = QVBoxLayout()
         text.setSpacing(2)
-        text.addWidget(label("Your phone, now a private camera", "SectionTitle"))
+        text.addWidget(label("Your phone, now a private camera", "SectionTitle", wrap=True))
         text.addWidget(label(
             "A direct camera link. Your footage stays on this computer.",
             "Faint", wrap=True,
@@ -460,6 +548,8 @@ class LivePage(Page):
         if self.pairing_dialog is not None and session.source.kind == "phone":
             self.pairing_dialog.update_status("streaming")
         self._tile_sig = None
+        self._last_frame_seq = 0
+        self._update_status(session)
         self.timer.start()
 
     def _start_failed(self, message: str) -> None:
@@ -520,6 +610,7 @@ class LivePage(Page):
         self._refresh_paired_devices()
         if not silent:
             self._set_status("Stopped", "neutral", "Stopped." + (" The redacted recording was saved." if recording else ""))
+        self._refresh_system_status()
         self._refresh_verification()
 
     def _set_running(self, running: bool) -> None:
@@ -548,11 +639,32 @@ class LivePage(Page):
             self.banner.show_message("There is no recording from this run yet.", "info")
 
     # ------------------------------------------------------------------ live loop
+    def _mask_method_changed(self, method: str) -> None:
+        if hasattr(self.app.service, "update_settings"):
+            self.app.service.update_settings(redaction_method=method)
+        if hasattr(self.app, "persist_settings"):
+            self.app.persist_settings()
+        if hasattr(self.app, "settings_changed"):
+            self.app.settings_changed()
+        if self.session is not None and hasattr(self.session, "set_redaction_method"):
+            self.session.set_redaction_method(method)
+        self._refresh_system_status()
+
+    def _ocr_toggled(self, enabled: bool) -> None:
+        self.app.service.update_settings(live_ocr_enabled=enabled)
+        self.app.persist_settings()
+        if self.session is not None and hasattr(self.session, "set_live_ocr_enabled"):
+            self.session.set_live_ocr_enabled(enabled)
+        self._refresh_system_status()
+
     def _tick(self) -> None:
         s = self.session
         if s is None:
             return
-        frame = s.latest_frame()
+        if hasattr(s, "latest_frame_if_newer"):
+            self._last_frame_seq, frame = s.latest_frame_if_newer(self._last_frame_seq)
+        else:
+            frame = s.latest_frame()
         faces = s.faces()
         if frame is not None:
             overlays = [Overlay("face", f["bbox"], f["label"], "blurred" if f["blurred"] else "visible", f["face_id"]) for f in faces]
@@ -560,23 +672,137 @@ class LivePage(Page):
         self._refresh_tiles(s)
         self._status_tick += 1
         self._device_refresh_tick += 1
-        if self._device_refresh_tick % 10 == 0:
+        if self._device_refresh_tick % 25 == 0:
             self._refresh_paired_devices()
-        if self._status_tick % 12 == 0:
+        if self._status_tick % 15 == 0:
             self._update_status(s)
         if s.state == "error":
             self.banner.show_message(mask_url(s.error or "The camera session ended."), "danger")
             self.stop(silent=True)
             self._set_status("Error", "danger", "The session stopped. See the message above.")
+            self._refresh_system_status(error_text=s.error or "Camera error")
+
+    def _set_status_row(self, key: str, kind: str, text: str) -> None:
+        row = self._status_rows.get(key)
+        if row is None:
+            return
+        dot, lbl = row
+        dot.set(kind)
+        lbl.setText(text)
+
+    def _refresh_system_status(self, st: Optional[dict] = None, error_text: str = "") -> None:
+        svc = getattr(self.app, "service", None)
+        cfg = getattr(svc, "config", None)
+        diag = svc.diagnostics() if (svc is not None and hasattr(svc, "diagnostics")) else {}
+        det_diag = diag.get("detector", {})
+        ocr_diag = diag.get("ocr", {})
+        rt_model_path = (diag.get("models", {}).get("realtime", {}) or {}).get("path", "")
+        rt_model_name = Path(rt_model_path).name if rt_model_path else "best1.pt"
+        privacy_mode = self.mode.current() if hasattr(self, "mode") else "auto"
+        mask_mode = getattr(cfg, "redaction_method", "Blur") if cfg is not None else "Blur"
+        if hasattr(self, "mask_mode") and self.mask_mode.current() != mask_mode and mask_mode in ("Blur", "Pixelate", "Solid Mask"):
+            self.mask_mode.set_current(mask_mode, emit=False)
+
+        if st is None:
+            if error_text:
+                self._set_status_row("camera", "danger", f"Error · {mask_url(error_text)}")
+            else:
+                self._set_status_row("camera", "neutral", "Inactive · Resolution N/A · FPS N/A")
+            self._set_status_row("detection", "neutral", f"Inactive · Model: {rt_model_name}")
+            dev_str = det_diag.get("device") or "N/A"
+            cuda_ready = str(dev_str).startswith("cuda")
+            self._set_status_row(
+                "gpu", "neutral",
+                f"Inactive · Ready: {'CUDA GPU' if cuda_ready else dev_str.upper()}",
+            )
+            ocr_avail = ocr_diag.get("available")
+            if cfg is not None and not getattr(cfg, "live_ocr_enabled", False):
+                self._set_status_row("ocr", "neutral", "Inactive (live OCR off)")
+            elif ocr_avail is False:
+                self._set_status_row("ocr", "warn", f"Unavailable ({ocr_diag.get('reason', 'missing dependencies')})")
+            else:
+                self._set_status_row("ocr", "neutral", "Inactive (starts with camera)")
+            self._set_status_row("privacy", "neutral", f"{privacy_mode.capitalize()} · {mask_mode}")
+            self._set_status_row("processing", "neutral", "Inactive · Recording off")
+            return
+
+        state = st.get("state", "stopped")
+        res = st.get("resolution")
+        res_str = f"{res[0]}×{res[1]}" if (res and len(res) >= 2 and res[0] and res[1]) else "N/A"
+        fps_val = st.get("fps")
+        min_fps = st.get("min_fps")
+        fps_str = f"{fps_val:.1f} FPS" if (fps_val is not None and st.get("frames", 0) >= 2) else "N/A"
+        if min_fps is not None and st.get("frames", 0) >= 4:
+            fps_str += f" (min {min_fps:.1f})"
+        cam_ctrl = st.get("camera_controls") or {}
+        if cam_ctrl.get("fixed_zoom_applied"):
+            fov_note = f" · Zoom fixed ({cam_ctrl.get('zoom_value', 0):.0f})"
+        elif cam_ctrl:
+            fov_note = " · Auto-zoom driver-controlled"
+        else:
+            fov_note = ""
+        cam_kind = "ok" if state == "live" else ("warn" if state == "reconnecting" else ("danger" if state == "error" else "neutral"))
+        self._set_status_row("camera", cam_kind, f"{state.capitalize()} · {res_str} · {fps_str}{fov_note}")
+
+        det_active = bool(st.get("detection_active", False))
+        model_name = st.get("model_name") or rt_model_name
+        tracks_n = int(st.get("active_tracks", 0))
+        held_n = int(st.get("held_tracks", 0))
+        if state == "error" or st.get("masked_frames", 0) > 0 and not det_active:
+            self._set_status_row("detection", "danger", f"Failed · {model_name}")
+        elif det_active:
+            held_txt = f", {held_n} held" if held_n else ""
+            self._set_status_row("detection", "ok", f"Active · {model_name} · {tracks_n} track(s){held_txt}")
+        else:
+            self._set_status_row("detection", "neutral", f"Starting · {model_name}")
+
+        device = str(st.get("device") or "N/A")
+        cuda_on = bool(st.get("cuda_active", False))
+        fp16_on = bool(st.get("fp16_active", False))
+        prec = "FP16" if fp16_on else "FP32"
+        if state == "live":
+            if cuda_on:
+                self._set_status_row("gpu", "ok", f"CUDA Active ({device} · {prec})")
+            else:
+                self._set_status_row("gpu", "warn", f"CPU Fallback ({device} · {prec})")
+        else:
+            self._set_status_row("gpu", "neutral", f"Inactive ({device})")
+
+        if st.get("ocr_active"):
+            self._set_status_row("ocr", "ok", "Active (region-gated)")
+        elif not st.get("ocr_enabled"):
+            self._set_status_row("ocr", "neutral", "Inactive (off for live speed)")
+        else:
+            self._set_status_row("ocr", "warn", "Unavailable")
+
+        self._set_status_row(
+            "privacy", "ok" if state == "live" else "neutral",
+            f"{str(st.get('privacy_mode', privacy_mode)).capitalize()} · {st.get('masking_mode', mask_mode)}",
+        )
+
+        yolo_ms = st.get("yolo_ms")
+        mask_ms = st.get("masking_ms")
+        rec_on = bool(st.get("recording_active", False))
+        timing = []
+        if yolo_ms is not None:
+            timing.append(f"YOLO {yolo_ms:.1f} ms")
+        if mask_ms is not None:
+            timing.append(f"Mask {mask_ms:.1f} ms")
+        proc_txt = ("Active" if state == "live" else state.capitalize())
+        if timing:
+            proc_txt += " · " + " · ".join(timing)
+        proc_txt += " · Recording" if rec_on else " · Not recording"
+        self._set_status_row("processing", "ok" if state == "live" else "neutral", proc_txt)
 
     def _update_status(self, s) -> None:
         st = s.status()
-        self.stats["fps"].set_value(f"{st['fps']:.1f}")
-        self.stats["latency"].set_value("—" if st["latency_ms"] is None else f"{st['latency_ms']:.0f}")
-        self.stats["inference"].set_value("—" if st["inference_ms"] is None else f"{st['inference_ms']:.0f}")
+        self.stats["fps"].set_value(f"{st['fps']:.1f}" if st.get("frames", 0) >= 2 else "N/A")
+        self.stats["latency"].set_value("N/A" if st["latency_ms"] is None else f"{st['latency_ms']:.0f}")
+        self.stats["inference"].set_value("N/A" if st["inference_ms"] is None else f"{st['inference_ms']:.0f}")
         self.stats["dropped"].set_value(str(st["dropped_frames"]))
         self.stats["redactions"].set_value(str(s.stats["redacted"]))
-        self.focus_stats.setText(f"{st['fps']:.1f} FPS  ·  {'—' if st['latency_ms'] is None else format(st['latency_ms'], '.0f')} ms  ·  {st['dropped_frames']} dropped")
+        self.focus_stats.setText(f"{st['fps']:.1f} FPS  ·  {'N/A' if st['latency_ms'] is None else format(st['latency_ms'], '.0f')} ms  ·  {st['dropped_frames']} dropped")
+        self._refresh_system_status(st)
         if st["state"] == "reconnecting":
             self._set_status("Reconnecting", "warn", "The stream dropped. Trying to reconnect…")
         elif st["state"] == "live":
@@ -591,6 +817,7 @@ class LivePage(Page):
         if self.session is not None:
             self.session.set_face_mode(key)
             self._tile_sig = None
+        self._refresh_system_status(self.session.status() if self.session is not None else None)
 
     def _canvas_clicked(self, x: float, y: float) -> None:
         if self.session is None:
@@ -912,8 +1139,13 @@ class LivePage(Page):
             self.preview_card.layout.setContentsMargins(18, 16, 18, 18)
             self.preview_card.setObjectName("Card")
         self.canvas.set_cover(self._fullscreen)
+        self.preview_card.setSizePolicy(
+            QSizePolicy.Expanding,
+            QSizePolicy.Expanding if on else QSizePolicy.Preferred,
+        )
+        self._left_layout.setStretchFactor(self.preview_card, 1 if on else 0)
         self.right_host.setVisible(not on)
-        for w in (*self.stats.values(), self.verify):
+        for w in (*self.stats.values(), self.system_status_card, self.verify):
             w.setVisible(not on)
         header = []
         fx._collect(self.header_row, header)
@@ -945,6 +1177,7 @@ class LivePage(Page):
         super().hideEvent(event)
 
     def on_show(self) -> None:
+        self._refresh_system_status(self.session.status() if self.session is not None else None)
         self._refresh_verification()
         self._refresh_paired_devices()
         if self.session is None and self.camera_combo.count() <= 1:
@@ -953,3 +1186,6 @@ class LivePage(Page):
     def shutdown(self) -> None:
         self.stop(silent=True)
         self.pairing_timer.stop()
+        for w in (self.scan_worker, self.start_worker, self.probe_worker, self.pairing_worker):
+            if w is not None and w.isRunning():
+                w.wait(3000)

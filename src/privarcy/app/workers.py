@@ -6,10 +6,39 @@ import threading
 import time
 import traceback
 
-from PyQt5.QtCore import QThread, pyqtSignal
+from PyQt5.QtCore import QThread, QTimer, pyqtSignal
+
+# Keep every started QThread alive until after Qt delivers its ``finished``
+# signal on the main event loop, then schedule ``deleteLater()``. Without this,
+# dropping the last Python reference inside a ``finished`` slot destroys the
+# underlying C++ QThread while the OS thread is still unwinding on Windows.
+_ACTIVE_WORKERS: set = set()
 
 
-class BackendLoader(QThread):
+class _ManagedThread(QThread):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._lifecycle_hooked = False
+
+    def start(self, *args, **kwargs) -> None:
+        _ACTIVE_WORKERS.add(self)
+        if not self._lifecycle_hooked:
+            self._lifecycle_hooked = True
+            self.finished.connect(self._schedule_release)
+        super().start(*args, **kwargs)
+
+    def _schedule_release(self) -> None:
+        QTimer.singleShot(50, self._finalize_release)
+
+    def _finalize_release(self) -> None:
+        if self.isRunning():
+            QTimer.singleShot(50, self._finalize_release)
+            return
+        _ACTIVE_WORKERS.discard(self)
+        self.deleteLater()
+
+
+class BackendLoader(_ManagedThread):
     """Builds BackendService (loads YOLO etc.) off the UI thread."""
     loaded = pyqtSignal(object)
     failed = pyqtSignal(str)
@@ -22,7 +51,7 @@ class BackendLoader(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}\n\n{traceback.format_exc(limit=4)}")
 
 
-class FuncWorker(QThread):
+class FuncWorker(_ManagedThread):
     """Run any callable in a thread; emits result or error text."""
     done = pyqtSignal(object)
     error = pyqtSignal(str)
@@ -38,7 +67,7 @@ class FuncWorker(QThread):
             self.error.emit(f"{exc}")
 
 
-class ProcessingWorker(QThread):
+class ProcessingWorker(_ManagedThread):
     """Runs one video job. Progress is throttled so the UI thread is never flooded."""
     progress = pyqtSignal(dict)
     completed = pyqtSignal(object)
@@ -129,7 +158,7 @@ class ProcessingWorker(QThread):
         self.service.cancel_job()
 
 
-class ScanWorker(QThread):
+class ScanWorker(_ManagedThread):
     """Lists the distinct people in a video (one quick pass) without blocking the UI."""
     progress = pyqtSignal(int, int)
     done = pyqtSignal(object)

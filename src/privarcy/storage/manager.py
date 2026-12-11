@@ -116,7 +116,12 @@ class StorageManager:
             return None
 
     def list_jobs(self, limit: int = 50) -> List[JobManifest]:
-        jobs = [j for j in (self.load_job(p.stem) for p in self.d1_jobs.glob("*.json")) if j is not None]
+        paths = list(self.d1_jobs.glob("*.json"))
+        # For large histories, pre-filter by mtime so opening Dashboard/History stays O(limit).
+        if len(paths) > max(limit * 2, 200):
+            paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            paths = paths[: max(limit * 2, 200)]
+        jobs = [j for j in (self.load_job(p.stem) for p in paths) if j is not None]
         jobs.sort(key=lambda j: j.created_at, reverse=True)
         return jobs[:limit]
 
@@ -133,10 +138,12 @@ class StorageManager:
         return path
 
     def save_review_items(self, job_id: str, items: List[dict]) -> None:
-        """Persist the review queue so it survives a restart. Items hold boxes, class,
+        """Persist the review queue atomically so it survives a restart. Items hold boxes, class,
         confidence and crop paths - never recognised text."""
         path = self.job_frames_dir(job_id) / "review_items.json"
-        path.write_text(json.dumps(items), encoding="utf-8")
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(items), encoding="utf-8")
+        tmp.replace(path)
 
     def load_review_items(self, job_id: str) -> List[dict]:
         path = self.d3_dir / job_id / "review_items.json"

@@ -119,14 +119,15 @@ class FacePolicy:
         embedding, crop = found
         with self._lock:
             mode, selected = self.mode, set(self.selected)
+        merge_thr = self.book.merge_threshold
+        sel_thr = self.book.selected_threshold
         face_id, sim = self.book.best_match(embedding)
         if mode == FaceMode.SELECTED and selected:
             # bias to blur: a looser match against SELECTED people so one of them is not missed
             sel_id, sel_sim = self.book.best_match(embedding, only=selected)
-            if sel_id is not None and sel_sim >= SELECTED_THRESHOLD and (face_id is None or sel_sim >= sim - 0.02 or sim < MERGE_THRESHOLD):
+            if sel_id is not None and sel_sim >= sel_thr and (face_id is None or sel_sim >= sim - 0.02 or sim < merge_thr):
                 face_id, sim = sel_id, sel_sim
-        threshold = MERGE_THRESHOLD
-        if face_id is not None and sim >= (SELECTED_THRESHOLD if face_id in selected and mode == FaceMode.SELECTED else threshold):
+        if face_id is not None and sim >= (sel_thr if face_id in selected and mode == FaceMode.SELECTED else merge_thr):
             self.book.observe(face_id, embedding, crop, frame_number)
             return face_id
         if not self.allow_new:

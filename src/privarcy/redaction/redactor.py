@@ -94,19 +94,30 @@ class FrameRedactor:
             return region
 
         if self.config.method == "gaussian":
+            if max(h, w) >= 64:
+                scale = 0.25 if max(h, w) >= 128 else 0.5
+                small = cv2.resize(region, (max(2, int(w * scale)), max(2, int(h * scale))), interpolation=cv2.INTER_AREA)
+                k = max(3, int(round(self.config.blur_strength * scale)))
+                if k % 2 == 0:
+                    k += 1
+                k = min(k, small.shape[0] | 1, small.shape[1] | 1)
+                if k % 2 == 0:
+                    k = max(1, k - 1)
+                small = cv2.GaussianBlur(small, (k, k), 0, borderType=cv2.BORDER_REFLECT_101)
+                return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
             # Kernel can't exceed the region's own size, and must stay odd.
             k = min(self.config.blur_strength, h if h % 2 == 1 else h - 1, w if w % 2 == 1 else w - 1)
             k = max(1, k)
             if k % 2 == 0:
                 k -= 1
             k = max(1, k)
-            return cv2.GaussianBlur(region, (k, k), 0)
+            return cv2.GaussianBlur(region, (k, k), 0, borderType=cv2.BORDER_REFLECT_101)
 
         if self.config.method == "pixelate":
             blocks = max(1, self.config.pixelate_blocks)
             small_w = max(1, w // blocks)
             small_h = max(1, h // blocks)
-            small = cv2.resize(region, (small_w, small_h), interpolation=cv2.INTER_LINEAR)
+            small = cv2.resize(region, (small_w, small_h), interpolation=cv2.INTER_AREA)
             return cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
 
         if self.config.method == "solid":

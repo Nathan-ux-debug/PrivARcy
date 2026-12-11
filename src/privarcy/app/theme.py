@@ -55,6 +55,8 @@ def rgba(hex_color: str, alpha: float) -> str:
 
 
 def _base_stylesheet() -> str:
+    from privarcy import paths
+    chevron = (paths.assets_dir() / "chevron-down.svg").resolve().as_posix()
     return f"""
 * {{ font-family: {FONT}; font-size: 13px; color: {TEXT}; }}
 QMainWindow, QWidget#Root {{ background: {BG}; }}
@@ -108,6 +110,7 @@ QPushButton#Primary:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_H
 QPushButton#Primary:disabled {{ background: #CFC4FF; border-color: #CFC4FF; color: white; }}
 QPushButton#Danger {{ background: {DANGER}; border: 1px solid {DANGER}; color: white; font-weight: 600; }}
 QPushButton#Danger:hover {{ background: #B42318; border-color: #B42318; color: white; }}
+QPushButton#Danger:disabled {{ background: #F5B8B4; border-color: #F5B8B4; color: white; }}
 QLabel#ReviewBadge {{ background: {DANGER}; color: white; border: 1px solid #FFFFFF; border-radius: 10px; font-size: 10px; font-weight: 700; }}
 QPushButton#Ghost {{ border: none; background: transparent; color: {ACCENT}; padding: 4px 6px; font-weight: 500; }}
 QPushButton#Ghost:hover {{ background: {ACCENT_SOFT}; }}
@@ -122,7 +125,9 @@ QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QTextEdit {{
     border: 1px solid {BORDER_STRONG}; border-radius: 8px; padding: 6px 9px; background: white; selection-background-color: {ACCENT_SOFT};
 }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border: 1px solid {ACCENT}; }}
-QComboBox::drop-down {{ border: none; width: 22px; }}
+QComboBox {{ padding-right: 26px; }}
+QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; border: none; width: 24px; }}
+QComboBox::down-arrow {{ image: url("{chevron}"); width: 12px; height: 12px; }}
 QComboBox QAbstractItemView {{ border: 1px solid {BORDER}; background: white; selection-background-color: {ACCENT_SOFT}; selection-color: {TEXT}; outline: none; }}
 QRadioButton {{ spacing: 8px; background: transparent; }}
 QRadioButton::indicator {{ width: 14px; height: 14px; border: 1px solid {BORDER_STRONG}; border-radius: 8px; background: white; }}
@@ -272,6 +277,7 @@ QPushButton#Primary:pressed {{ background: #5233E0; }}
 QPushButton#Primary:disabled {{ background: #D5CBFF; border-color: #D5CBFF; color: white; }}
 QPushButton#Ghost:hover {{ background: {ACCENT_SOFT}; border: none; }}
 QPushButton#Danger:hover {{ background: #B42318; border-color: #B42318; color: white; }}
+QPushButton#Danger:disabled {{ background: #F5B8B4; border-color: #F5B8B4; color: white; }}
 
 /* controls */
 QPushButton#ClassChip {{ border-radius: 18px; }}

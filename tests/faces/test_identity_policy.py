@@ -112,3 +112,20 @@ def test_preview_policy_updates_a_copy_of_the_processing_face_book():
 @pytest.mark.parametrize("raw,expected", [("auto", FaceMode.AUTO), ("SELECTED", FaceMode.SELECTED), ("every", FaceMode.EVERY), ("junk", FaceMode.AUTO)])
 def test_mode_parse(raw, expected):
     assert FaceMode.parse(raw) == expected
+
+
+def test_book_respects_embedder_calibrated_thresholds():
+    class DeepFakeEmbedder(AngleEmbedder):
+        merge_threshold = 0.55
+        selected_threshold = 0.40
+
+    # 50 degrees -> cosine ~0.64: merges under ArcFace (0.55), stays distinct under HOG default (0.95)
+    deep_policy = FacePolicy(FaceBook(DeepFakeEmbedder()), FaceMode.AUTO)
+    d1 = deep_policy.identify(face_frame([(A, 0)]), A)
+    d2 = deep_policy.identify(face_frame([(A, 50)]), A)
+    assert d1 == d2
+
+    hog_policy = FacePolicy(FaceBook(AngleEmbedder()), FaceMode.AUTO)
+    h1 = hog_policy.identify(face_frame([(A, 0)]), A)
+    h2 = hog_policy.identify(face_frame([(A, 50)]), A)
+    assert h1 != h2

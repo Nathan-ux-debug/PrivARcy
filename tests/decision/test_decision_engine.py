@@ -71,6 +71,27 @@ class TestPIIRules(unittest.TestCase):
     def test_generic_document_title_is_not_sensitive(self):
         self.assertFalse(contains_pii("Birth Certificate issued by City Office")[0])
 
+    def test_international_and_philippine_phone_and_ids_detected(self):
+        for text, expected in (
+            ("Call me at +63 917 123 4567", "phone_number"),
+            ("Mobile: 0917-123-4567", "phone_number"),
+            ("SSS: 12-3456789-0", "national_id_number"),
+            ("PhilSys: 1234-5678-9012-3456", "national_id_number"),
+            ("IBAN DE89 3704 0044 0532 0130 00", "iban"),
+            ("Token sk-proj_abcdefghijklmnop123456", "secret_token"),
+        ):
+            found, patterns = contains_pii(text)
+            self.assertTrue(found, f"Expected PII match for {text!r}")
+            self.assertIn(expected, patterns)
+
+    def test_ungrouped_non_luhn_digit_run_is_not_credit_card(self):
+        found, patterns = contains_pii("OrderRef 123456789012345")
+        self.assertFalse(found)
+        self.assertEqual(patterns, [])
+        found_valid, patterns_valid = contains_pii("Card 4111111111111111")
+        self.assertTrue(found_valid)
+        self.assertIn("credit_card_number", patterns_valid)
+
 
 class TestDecisionEngineHighConfidence(unittest.TestCase):
     """Definition of Done: unit tests pass for HIGH confidence inputs."""

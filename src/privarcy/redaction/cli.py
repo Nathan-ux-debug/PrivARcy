@@ -41,10 +41,10 @@ def _load_detector(model_path: str, device: str | None, conf: float):
     unless you actually run the CLI — the library code (redactor.py,
     video_writer.py) works with detections from any source."""
     try:
-        from yolo_detection import YOLODetector
+        from privarcy.detection import YOLODetector
     except ImportError as exc:
         raise RuntimeError(
-            "The 'yolo_detection' package is required to run this CLI "
+            "The 'privarcy.detection' package is required to run this CLI "
             "(it supplies the detections that get redacted)."
         ) from exc
     return YOLODetector(model_path=model_path, device=device, confidence_threshold=conf)
@@ -52,10 +52,10 @@ def _load_detector(model_path: str, device: str | None, conf: float):
 
 def _run_on_video(detector, redactor: FrameRedactor, video_path: str, output_path: str, fps: float | None) -> dict:
     try:
-        from frame_extraction import FrameExtractor
+        from privarcy.mlops.frame_extraction import FrameExtractor
     except ImportError as exc:
         raise RuntimeError(
-            "The 'frame_extraction' package is required for --video mode."
+            "The 'privarcy.mlops.frame_extraction' package is required for --video mode."
         ) from exc
 
     # fps=None means "keep every native frame" — target_fps is clamped to

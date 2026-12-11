@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import List, Optional
 
 import numpy as np
-from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
@@ -48,6 +48,9 @@ class FrameCanvas(QWidget):
         self._mark_drag: Optional[dict] = None
         self.show_labels = True
         self.busy_text = ""
+
+    def sizeHint(self) -> QSize:
+        return QSize(max(640, self.minimumWidth()), max(440, self.minimumHeight()))
 
     # ------------------------------------------------------------------ content
     def set_frame(self, bgr: Optional[np.ndarray], overlays=()) -> None:

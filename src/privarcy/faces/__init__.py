@@ -24,6 +24,7 @@ Public API:
 from .exceptions import FacePrivacyError
 from .models import FaceBox, MatchResult
 from .detector import FaceDetector, YoloFaceDetector, CompositeFaceDetector, build_face_detector, opencv_diagnosis
+from .deep_embedder import AutoFaceEmbedder, DeepFaceEmbedder
 from .embedder import FaceEmbedder
 from .matcher import FaceMatcher
 from .identity import FaceBook, FaceIdentity
@@ -36,6 +37,8 @@ __all__ = [
     "build_face_detector",
     "opencv_diagnosis",
     "FaceEmbedder",
+    "DeepFaceEmbedder",
+    "AutoFaceEmbedder",
     "FaceMatcher",
     "FaceBook",
     "FaceIdentity",

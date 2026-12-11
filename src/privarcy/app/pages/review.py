@@ -59,6 +59,8 @@ class ReviewPage(Page):
         self.confirm_selected_btn = button("Confirm selected", "Primary", callback=lambda: self._decide_selected("confirmed"))
         self.reject_selected_btn = button("Reject selected", "Danger", callback=lambda: self._decide_selected("rejected"))
         for control in (self.select_all_btn, self.confirm_selected_btn, self.reject_selected_btn):
+            control.setMinimumWidth(0)
+            control.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             selection.addWidget(control)
             control.setVisible(False)
         selection.addStretch()
@@ -67,6 +69,8 @@ class ReviewPage(Page):
         cols = QHBoxLayout()
         cols.setSpacing(18)
         self.list_card = Card("Pending", padding=14)
+        self.list_card.setMinimumWidth(0)
+        self.list_card.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.list_card.setFixedHeight(600)
         self.list = QListWidget()
         self.list.setObjectName("ReviewList")
@@ -75,12 +79,14 @@ class ReviewPage(Page):
         self.list.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.list.setSpacing(6)
         self.list.currentRowChanged.connect(self._select)
-        self.list_card.add(self.list)
+        self.list_card.add(self.list, 1)
         self.empty = EmptyState("review", "Nothing to review", "When a video produces detections between 50% and 80% confidence, they appear here.")
-        self.list_card.add(self.empty)
+        self.list_card.add(self.empty, 1)
         cols.addWidget(self.list_card, 4, Qt.AlignTop)
 
         self.detail = Card("Detection", padding=18)
+        self.detail.setMinimumWidth(0)
+        self.detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.detail.setMinimumHeight(600)
         self.crop = ImageLabel("Select an item")
         self.crop.setMinimumHeight(260)
@@ -99,9 +105,11 @@ class ReviewPage(Page):
         self.confirm_btn = button("Confirm — redact", "Primary", "check", callback=lambda: self._decide("confirmed"))
         self.reject_btn = button("Reject — leave visible", "Danger", "x", callback=lambda: self._decide("rejected"))
         self.skip_btn = button("Skip", "Ghost", callback=self._skip)
-        row.addWidget(self.confirm_btn)
-        row.addWidget(self.reject_btn)
-        row.addStretch()
+        for btn in (self.confirm_btn, self.reject_btn):
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        row.addWidget(self.confirm_btn, 1)
+        row.addWidget(self.reject_btn, 1)
         row.addWidget(self.skip_btn)
         self.detail.add(row)
         self.detail.add(label("Your decision is saved to the correction log. It guides future review without retraining the detector.", "Faint", wrap=True))
@@ -207,6 +215,8 @@ class ReviewPage(Page):
         self.worker.start()
 
     def _resolve_selected(self, items: list[dict], decision: str) -> int:
+        if hasattr(self.app.service, "resolve_review_items"):
+            return self.app.service.resolve_review_items(items, decision)
         completed = 0
         for item in items:
             self.app.service.resolve_review_item(item, decision)
@@ -336,6 +346,10 @@ class ReviewPage(Page):
     def _failed(self, message: str) -> None:
         self.banner.show_message(f"Could not complete this decision: {message}. The item is still pending.", "danger")
         self._set_actions(self.current is not None)
+
+    def shutdown(self) -> None:
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.wait(5000)
 
 
 def QLabel_pixmap(path):
