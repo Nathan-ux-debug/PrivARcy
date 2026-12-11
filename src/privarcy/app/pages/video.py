@@ -11,26 +11,48 @@ from pathlib import Path
 from typing import Dict, Optional
 
 import cv2
-from PyQt5.QtCore import QSize, QTimer, Qt, QUrl
+from PyQt5.QtCore import QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
-    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QProgressBar, QPushButton, QSlider, QStackedWidget,
-    QToolButton, QVBoxLayout, QWidget,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QStackedWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
 
 from privarcy.faces import MODE_HELP, FaceMode
 from privarcy.pipeline.plan import EditPlan
+
 from ..canvas import FrameCanvas
 from ..icons import make_icon
 from ..manual_blur import ManualBlurPanel
 from ..widgets import (
-    Banner, Card, FaceTile, Page, Pill, Segmented, StatTile, bgr_to_pixmap, button, chip_button, clear_layout, human_bytes,
-    human_duration, label,
+    Banner,
+    Card,
+    FaceTile,
+    Page,
+    Pill,
+    Segmented,
+    StatTile,
+    bgr_to_pixmap,
+    button,
+    chip_button,
+    clear_layout,
+    human_bytes,
+    human_duration,
+    label,
 )
 from ..workers import FuncWorker, ProcessingWorker, ScanWorker
 
 SENSITIVE = [("id_card", "ID card"), ("credit_card", "Payment card"), ("screen", "Screen"), ("license_plate", "License plate")]
-FACE_MODES = [("auto", "Auto"), ("selected", "Selected only"), ("every", "Every face")]
+FACE_MODES = [("auto", "Auto"), ("selected", "Selected only")]
 
 
 def read_frame(path: str, index: int):
@@ -44,6 +66,10 @@ def read_frame(path: str, index: int):
 
 
 class VideoPage(Page):
+    frame_read_ready = pyqtSignal(int, int, object)
+    frame_read_failed = pyqtSignal(int, str)
+    frame_read_finished = pyqtSignal(int)
+
     def __init__(self, app) -> None:
         super().__init__("Edit & preview", "Shape the final result as you watch. The preview moves with the footage "
                                            "and updates instantly as you choose what to hide.")
@@ -62,6 +88,13 @@ class VideoPage(Page):
         self._tiles: Dict[str, FaceTile] = {}
         self._loading = False
         self._playing = False
+        self._follow_processing = True
+        self._last_processing_frame = -1
+        self._frame_read_worker: Optional[FuncWorker] = None
+        self._frame_read_worker_token: Optional[int] = None
+        self._pending_frame_read: Optional[int] = None
+        self._frame_read_token = 0
+        self._starting_after_preview = False
         self._scan_ids: set = set()
         self._autoplay_pending = False
         self.frame_index = 0
@@ -70,6 +103,12 @@ class VideoPage(Page):
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(220)
         self._debounce.timeout.connect(self._load_frame)
+        self._processing_preview_timer = QTimer(self)
+        self._processing_preview_timer.setInterval(100)
+        self._processing_preview_timer.timeout.connect(self._display_processing_frame)
+        self.frame_read_ready.connect(self._processing_frame_loaded)
+        self.frame_read_failed.connect(self._processing_frame_failed)
+        self.frame_read_finished.connect(self._processing_frame_finished)
 
         self.choose_btn = button("Choose video…", "", "folder", callback=self.choose)
         self.header_actions.addWidget(self.choose_btn)
@@ -97,7 +136,7 @@ class VideoPage(Page):
         left.setSpacing(12)
         card = Card("")
         self.canvas = FrameCanvas("No video selected. Choose a video to begin.")
-        self.canvas.setMinimumHeight(340)
+        self.canvas.setMinimumHeight(600)
         self.canvas.clicked.connect(self._canvas_clicked)
         self.canvas.rect_drawn.connect(self._region_drawn)
         self.canvas.stroke_drawn.connect(self._stroke_drawn)
@@ -242,6 +281,9 @@ class VideoPage(Page):
         self.manual.changed.connect(self._render)
         self.manual.mode_changed.connect(self.canvas.set_mode)
         self.manual.brush_changed.connect(self.canvas.set_brush_radius)
+        self.canvas.mark_move_started.connect(self._stop_play)
+        self.canvas.mark_selected.connect(self._select_manual_region)
+        self.canvas.mark_moved.connect(self.manual.move_region)
         return self.manual
 
     def _build_run_card(self) -> QFrame:
@@ -261,8 +303,11 @@ class VideoPage(Page):
         top.addWidget(self.status_pill)
         self.start_btn = button("Start processing", "Primary", "play", callback=self.start)
         self.cancel_btn = button("Cancel", "Danger", "stop", "#D92D20", callback=self.cancel)
+        self.follow_btn = button("Follow processing", "", "play", callback=self._follow_latest_processing_frame)
+        self.follow_btn.hide()
         self.start_btn.setEnabled(False)
         self.cancel_btn.setEnabled(False)
+        top.addWidget(self.follow_btn)
         top.addWidget(self.start_btn)
         top.addWidget(self.cancel_btn)
         lay.addLayout(top)
@@ -333,12 +378,16 @@ class VideoPage(Page):
         if self.worker is not None:
             self.banner.show_message("A job is running. Wait for it to finish or cancel it first.", "warn")
             return
+        self._starting_after_preview = False
+        self._frame_read_token += 1
+        self._pending_frame_read = None
         self._stop_play()
         self.banner.hide()
         self.result_card.hide()
         info = self.app.service.validate_video(path)
         if not info.get("ok"):
             self.video_path, self.info = None, None
+            self.start_btn.setText("Start processing")
             self.canvas.set_frame(None)
             self.canvas.placeholder = "Cannot use this file"
             self.file_label.setText(Path(path).name)
@@ -348,6 +397,10 @@ class VideoPage(Page):
             self._set_status("Idle", "neutral", "Choose a valid video to begin.")
             return
         self.video_path, self.info = path, info
+        self.last_result = None
+        self._follow_processing = True
+        self._last_processing_frame = -1
+        self.start_btn.setText("Start processing")
         self.plan = EditPlan()
         self.manual.bind_plan(self.plan)
         self._cache.clear()
@@ -381,7 +434,7 @@ class VideoPage(Page):
         self.policy = self.app.service.new_face_policy(self.mode.current() or "auto", book=None)
         self.preview = self.app.service.create_preview(self.policy)
         self._clear_tiles()
-        self.scan_label.setText("People scan is running in the background. Preview playback has started.")
+        self.scan_label.setText("Face scanning runs in the background while you preview. You can pause playback without interrupting the scan.")
         self.scan_bar.setValue(0)
         self.scan_bar.show()
         self.rescan_btn.setEnabled(False)
@@ -427,6 +480,8 @@ class VideoPage(Page):
     # ------------------------------------------------------------------ frames + instant preview
     def _slider_changed(self, value: int) -> None:
         self.frame_index = value
+        if self.worker is not None:
+            self._follow_processing = False
         self._update_time()
         self._debounce.start()
 
@@ -477,6 +532,8 @@ class VideoPage(Page):
         """Analyse the chosen frame once (slow: runs the detector) then render instantly."""
         if not self.video_path or self.preview is None:
             return
+        if self.worker is not None and self._follow_processing:
+            return
         if self.scan_worker is not None:
             frame = read_frame(self.video_path, self.frame_index)
             if frame is None:
@@ -496,6 +553,10 @@ class VideoPage(Page):
             self._render()
             self._after_frame_shown()
             return
+        if self.worker is not None:
+            self.canvas.set_busy("Preparing a redacted preview…")
+            self._request_processing_frame(self.frame_index)
+            return
         frame = read_frame(self.video_path, self.frame_index)
         if frame is None:
             self._stop_play()
@@ -508,6 +569,92 @@ class VideoPage(Page):
         self._analyze_worker.error.connect(self._analysis_failed)
         self._analyze_worker.start()
 
+    def _request_processing_frame(self, index: int) -> None:
+        if self._frame_read_worker is not None:
+            self._pending_frame_read = index
+            return
+        self._pending_frame_read = None
+        self._frame_read_token += 1
+        token = self._frame_read_token
+        worker = FuncWorker(read_frame, self.video_path, index)
+        self._frame_read_worker = worker
+        self._frame_read_worker_token = token
+        worker.done.connect(lambda frame, t=token, i=index: self.frame_read_ready.emit(t, i, frame))
+        worker.error.connect(lambda message, t=token: self.frame_read_failed.emit(t, message))
+        worker.finished.connect(lambda t=token: self.frame_read_finished.emit(t))
+        worker.start()
+
+    def _processing_frame_loaded(self, token: int, index: int, frame) -> None:
+        if token != self._frame_read_token:
+            return
+        pending = self._pending_frame_read
+        if pending is not None and pending != index:
+            return
+        if pending == index:
+            self._pending_frame_read = None
+        if index != self.frame_index or self.worker is None:
+            return
+        if frame is None:
+            self._processing_frame_failed(token, "Could not decode the selected frame.")
+            return
+        self.worker.request_preview(frame, index)
+        self.canvas.set_busy("Waiting for redacted preview…")
+        self._after_frame_shown()
+
+    def _processing_frame_failed(self, token: int, message: str) -> None:
+        if token != self._frame_read_token:
+            return
+        self.canvas.set_busy("")
+        self.banner.show_message(f"Could not load a preview frame: {message}", "danger")
+
+    def _processing_frame_finished(self, token: int) -> None:
+        if token != self._frame_read_worker_token:
+            return
+        self._frame_read_worker = None
+        self._frame_read_worker_token = None
+        pending, self._pending_frame_read = self._pending_frame_read, None
+        if pending is not None and self.worker is not None:
+            self._request_processing_frame(pending)
+
+    def _processing_preview_ready(self, index: int, analysis) -> None:
+        self._cache[index] = analysis
+        if len(self._cache) > 12:
+            self._cache.pop(next(iter(self._cache)))
+        if index == self.frame_index and not self._follow_processing:
+            self.analysis = analysis
+            self.canvas.set_busy("")
+            self._refresh_faces()
+            self._render()
+
+    def _processing_preview_failed(self, index: int, message: str) -> None:
+        if index == self.frame_index and not self._follow_processing:
+            self.canvas.set_busy("")
+            self.banner.show_message(f"Could not prepare the redacted preview: {message}", "danger")
+
+    def _display_processing_frame(self, force: bool = False) -> None:
+        if self.worker is None:
+            return
+        frame_number, frame = self.worker.latest_processed_frame()
+        if frame is None or (not force and frame_number <= self._last_processing_frame):
+            return
+        self._last_processing_frame = max(self._last_processing_frame, frame_number)
+        if not self._follow_processing:
+            return
+        self.frame_index = max(0, frame_number - 1)
+        self.slider.blockSignals(True)
+        self.slider.setValue(min(self.frame_index, self.slider.maximum()))
+        self.slider.blockSignals(False)
+        self._update_time()
+        self.canvas.set_busy("")
+        self.canvas.set_frame(frame)
+
+    def _follow_latest_processing_frame(self) -> None:
+        if self.worker is None:
+            return
+        self._follow_processing = True
+        self._stop_play()
+        self._display_processing_frame(force=True)
+
     def _analysis_ready(self, index: int, analysis) -> None:
         self._cache[index] = analysis
         if len(self._cache) > 12:
@@ -518,8 +665,9 @@ class VideoPage(Page):
         self.analysis = analysis
         self._refresh_faces()
         self._render()
-        self.start_btn.setEnabled(self.worker is None)
-        self._set_status("Ready", "accent", "Ready to process.")
+        if self.worker is None:
+            self.start_btn.setEnabled(True)
+            self._set_status("Ready", "accent", "Ready to process.")
         if self._autoplay_pending:
             self._autoplay_pending = False
             self._start_play()
@@ -592,31 +740,35 @@ class VideoPage(Page):
             blur, _ = self.policy.decide(fid)
             if not face_on:
                 tile.set_state("", "Faces are turned off", False)
-            elif mode == FaceMode.EVERY:
-                tile.set_state("blurred", "Will be blurred", False)
             elif mode == FaceMode.AUTO:
                 tile.set_state("blurred" if blur else "visible", "Will be blurred" if blur else "Kept visible")
             else:
                 tile.set_state("blurred" if blur else "", "Will be blurred" if blur else "Stays visible")
 
     def _tile_clicked(self, face_id: str) -> None:
-        if self.policy is not None:
+        if self.policy is not None and self.worker is None:
             self.policy.toggle(face_id)
             self._refresh_faces()
             self._render()
 
     # ------------------------------------------------------------------ canvas interaction
     def _canvas_clicked(self, x: float, y: float) -> None:
+        if self.worker is not None:
+            return
         tab = self.tabs.current()
         if tab == "auto" and self.policy is not None:
             overlay = self.canvas.overlay_at(x, y)
-            if overlay is not None and overlay.kind == "face" and overlay.face_id and FaceMode.parse(self.mode.current()) != FaceMode.EVERY:
+            if overlay is not None and overlay.kind == "face" and overlay.face_id:
                 self._tile_clicked(overlay.face_id)
 
     def _tab_changed(self, key: str) -> None:
         self.stack.setCurrentIndex({"auto": 0, "manual": 1}[key])
         self.manual.activate(key == "manual")
         self.canvas.set_mode(self.manual.canvas_mode() if key == "manual" else "select")
+
+    def _select_manual_region(self, region) -> None:
+        self._stop_play()
+        self.manual.select_region(region)
 
     def _region_drawn(self, x1: float, y1: float, x2: float, y2: float) -> None:
         if self.info:
@@ -639,9 +791,7 @@ class VideoPage(Page):
         parts = []
         if self.chips["face"].isChecked():
             total = len(self._identities())
-            if mode == FaceMode.EVERY:
-                parts.append("Every face blurred, including new ones")
-            elif mode == FaceMode.AUTO:
+            if mode == FaceMode.AUTO:
                 kept = len(self.policy.keep_visible) if self.policy else 0
                 parts.append(f"Auto blur: {max(total - kept, 0)} faces blurred, {kept} kept visible, new faces blurred")
             else:
@@ -659,9 +809,16 @@ class VideoPage(Page):
 
     # --------------------------------------------------------------------- run
     def _set_controls_enabled(self, enabled: bool) -> None:
-        for w in (*self.chips.values(), self.mode, self.method, self.strength, self.tabs, self.manual,
-                  self.rescan_btn, self.slider, self.play_btn, self.back_btn, self.fwd_btn, self.choose_btn):
+        self.canvas.setAttribute(Qt.WA_TransparentForMouseEvents, not enabled)
+        for w in (*self.chips.values(), self.mode, self.method, self.strength, self.tabs, self.manual, self.rescan_btn):
+            w.setEnabled(enabled)
+        for tile in self._tiles.values():
+            tile.setEnabled(enabled)
+        for w in (self.slider, self.play_btn, self.back_btn, self.fwd_btn):
+            w.setEnabled(enabled or self.worker is not None)
+        for w in (self.choose_btn,):
             w.setEnabled(enabled or w is self.choose_btn)
+        self.follow_btn.setVisible(not enabled and self.worker is not None)
         self._set_play_icon(self._playing)
         if enabled:
             self._load_options()
@@ -673,21 +830,50 @@ class VideoPage(Page):
     def start(self) -> None:
         if not self.video_path or self.worker is not None:
             return
+        if self._analyze_worker is not None and self._analyze_worker.isRunning():
+            if not self._starting_after_preview:
+                self._starting_after_preview = True
+                self._stop_play()
+                self.start_btn.setEnabled(False)
+                QTimer.singleShot(40, self._wait_for_preview_before_start)
+            return
+        self._starting_after_preview = False
         self._stop_play()
         self.banner.hide()
         self.result_card.hide()
         self._options_changed()
-        self.worker = ProcessingWorker(self.app.service, self.video_path, plan=self.plan, face_policy=self.policy)
+        self.last_result = None
+        self._follow_processing = True
+        self._last_processing_frame = -1
+        preview_policy = self.policy.copy_for_preview() if self.policy is not None else None
+        processing_preview = self.app.service.create_preview(preview_policy)
+        self.worker = ProcessingWorker(
+            self.app.service, self.video_path, plan=self.plan, face_policy=self.policy,
+            preview_engine=processing_preview,
+        )
         self.worker.progress.connect(self._on_progress)
+        self.worker.preview_ready.connect(self._processing_preview_ready)
+        self.worker.preview_failed.connect(self._processing_preview_failed)
         self.worker.completed.connect(self._on_done)
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_finished)
         self._set_controls_enabled(False)
         self.cancel_btn.setEnabled(True)
         self.start_btn.setEnabled(False)
+        self.canvas.set_busy("Waiting for redacted output…")
         self._set_status("Running", "info", "Loading models and processing frames…")
         self.app.set_busy(True)
         self.worker.start()
+        self._processing_preview_timer.start()
+
+    def _wait_for_preview_before_start(self) -> None:
+        if not self._starting_after_preview:
+            return
+        if self._analyze_worker is not None and self._analyze_worker.isRunning():
+            QTimer.singleShot(40, self._wait_for_preview_before_start)
+            return
+        self._starting_after_preview = False
+        self.start()
 
     def cancel(self) -> None:
         if self.worker:
@@ -708,23 +894,34 @@ class VideoPage(Page):
 
     def _on_done(self, result) -> None:
         self.last_result = result
+        self._display_processing_frame()
         if result.cancelled:
-            self._set_status("Cancelled", "warn", f"Stopped at frame {result.frames}. Process the same file again to resume.")
+            self.start_btn.setText("Continue processing")
+            self._set_status("Cancelled", "warn", f"Stopped at frame {result.frames}. Preview the partial output, then continue when ready.")
         else:
+            self.start_btn.setText("Completed")
             self._set_status("Completed", "ok", f"Finished in {human_duration(result.processing_time)} ({result.avg_fps:.1f} fps average).")
             self.progress.setValue(1000)
         self._show_result(result)
 
     def _on_failed(self, message: str) -> None:
+        self.last_result = None
+        self.canvas.set_busy("")
         self._set_status("Failed", "danger", "Processing stopped.")
         self.banner.show_message(f"Processing failed: {message}\nNo partial file was kept. Check the video plays in another player, "
                                  "free some disk space, or try a different file.", "danger")
 
     def _on_finished(self) -> None:
         self.worker = None
+        self._processing_preview_timer.stop()
+        self.canvas.set_busy("")
         self._set_controls_enabled(self.video_path is not None)
-        self.start_btn.setEnabled(self.video_path is not None and self.preview is not None)
+        can_start = self.video_path is not None and self.preview is not None
+        if self.last_result is not None and not self.last_result.cancelled:
+            can_start = False
+        self.start_btn.setEnabled(can_start)
         self.cancel_btn.setEnabled(False)
+        self.follow_btn.hide()
         self.app.set_busy(False)
         self.app.refresh_badges()
         self.app.refresh_status()
@@ -749,22 +946,35 @@ class VideoPage(Page):
         grid = QGridLayout()
         grid.setContentsMargins(0, 4, 0, 0)
         grid.setHorizontalSpacing(8)
-        grid.addWidget(button("Open redacted video", "Primary", callback=lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(r.output_path))), 0, 0)
+        if Path(r.output_path).is_file():
+            title = "Preview partial output" if r.cancelled else "Open redacted video"
+            grid.addWidget(button(title, "Primary", callback=lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(r.output_path))), 0, 0)
+        else:
+            grid.addWidget(label("No frames were processed, so there is no partial video to preview.", "Faint", wrap=True), 0, 0)
         grid.addWidget(button("Show in folder", "", "folder", callback=lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(r.output_path).parent)))), 0, 1)
         if pending:
-            grid.addWidget(button(f"Review {pending} item(s)", "", "review", callback=lambda: self.app.navigate("Review Queue")), 1, 0)
+            grid.addWidget(button(f"Review {pending} item(s)", "Danger", "review", callback=lambda: self.app.navigate("Review Queue")), 1, 0)
         grid.setColumnStretch(2, 1)
         w = QWidget()
         w.setLayout(grid)
         self.result_body.addWidget(w)
 
     def on_show(self) -> None:
-        if self.worker is None and self.video_path:
+        if self.worker is not None:
+            self._processing_preview_timer.start()
+            self._display_processing_frame()
+        elif self.video_path:
             self._load_options()
             self._render()
 
+    def on_hide(self) -> None:
+        self._stop_play()
+        self._processing_preview_timer.stop()
+
     def shutdown(self) -> None:
         self._stop_play()
+        self._starting_after_preview = False
+        self._processing_preview_timer.stop()
         for w in (self.worker, self.scan_worker):
             if w is not None:
                 w.cancel()

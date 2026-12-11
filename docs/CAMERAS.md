@@ -3,7 +3,7 @@
 | Source | How | Needs |
 |---|---|---|
 | Built-in / USB | OS camera through OpenCV (DirectShow on Windows). Listed automatically; only devices that deliver a frame appear. | Camera not in use by another app; Windows camera privacy allowed for desktop apps. |
-| Android/iPhone companion app | Scan the desktop QR with PrivARcy Companion, choose front or rear camera, and tap **Start Camera**. Native camera video streams directly through WebRTC into the existing live redaction pipeline. | Companion app installed; phone and PC on the same Wi-Fi; private-network firewall access. |
+| Android/iPhone companion app | Scan the desktop QR with PrivARcy Companion and wait for secure pairing to finish; choose front or rear camera and tap **Start Camera** to stream. Native camera video streams directly through WebRTC into the existing live redaction pipeline. | Companion app installed; phone and PC on the same Wi-Fi; private-network firewall access. |
 | Phone app | A phone app turns the phone into a network camera; PrivARcy reads its stream. Presets for IP Webcam (Android) and DroidCam give the usual address and port. | Phone and PC on the same Wi-Fi; the app running. |
 | Network / IP camera | `rtsp://`, `rtsps://`, `http://`, `https://` streams (RTSP/H.264, HTTP/MJPEG). | Camera address, optional username and password. |
 
@@ -24,6 +24,8 @@ and any `file://` or other scheme (refused on purpose).
 * Typical messages: wrong address/port, "needs a username and password", "connected but no frame", "no answer after N s".
 * Streams reconnect automatically up to 3 times before the session ends; **Stop** always releases the device.
 * The Live Camera preview grows with the window, fits the frame without stretching it, and keeps camera controls and redaction status alongside it.
+* Recordings retain the live session's duration even when redaction processing drops frames; the latest redacted frame is held to fill timing gaps.
+* Local cameras are asked to use zero zoom. If the camera does not support this control and still auto-frames, disable auto-framing in the camera or Windows settings.
 
 ## QR-paired Android or iPhone camera
 
@@ -58,7 +60,8 @@ frames to the existing phone capture adapter and live redaction pipeline. The ex
    Android's minimum is API 21 (Android 5.0).
 
 3. Keep both devices on the same non-isolated Wi-Fi. In PrivARcy, open **Live Camera → Phone → Connect Phone with QR**.
-   In the installed app, tap **Scan QR Code** and scan the code displayed on the PC.
+   In the installed app, tap **Scan QR Code** and scan the code displayed on the PC. The app then verifies the PC and
+   securely saves the pairing; wait for the connection confirmation.
 4. In the app, select front or rear camera and tap **Start Camera**. Approve camera permission when asked. The app shows its
    local camera preview; the redacted video appears in PrivARcy's existing desktop preview and is saved when you stop the session.
 5. Close the QR popup with its window close button to hide it without stopping the phone or redaction session. Click
@@ -96,7 +99,7 @@ connected, or revoke the phone from the desktop.
 * **A saved PC cannot be discovered after changing Wi-Fi:** restart PrivARcy so its local listener and mDNS record bind to the current network address, then reconnect from the companion.
 * **Windows Firewall blocks access:** allow PrivARcy on the private network only. The service uses temporary ports, so do not add a permanent public inbound rule.
 * **App cannot connect or WebRTC does not connect:** confirm the phone and PC can reach each other on the same LAN and that private-network firewall access is allowed. The selected baseline has no TURN fallback; some isolated, routed, or restrictive Wi-Fi networks will not carry direct peer-to-peer media.
-* **Permission denied or token expired:** allow camera access in phone settings and tap **Start Camera** again. A new QR is needed only for initial enrollment or after revocation; saved phones reconnect without scanning it again.
+* **Permission denied:** allow camera access in phone settings and tap **Start Camera** again. **Pairing code expired:** generate a fresh QR in PrivARcy and scan it; saved phones reconnect without scanning again unless pairing was revoked.
 * **App is backgrounded or screen locks:** Android and iOS may suspend camera/network work. The companion intentionally stops streaming when backgrounded; reopen it, connect to the saved PC, and tap **Start Camera** again.
 
 The automated suite exercises certificate validation, token/origin rejection, local HTTPS, WebRTC signaling, synthetic frame delivery,

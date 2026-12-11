@@ -12,10 +12,21 @@ from typing import Callable, List, Optional
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import (
-    QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QSlider, QToolButton, QVBoxLayout, QWidget,
+    QButtonGroup,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
 
 from privarcy.pipeline.plan import ManualRegion
@@ -74,6 +85,8 @@ class ManualBlurPanel(QWidget):
         self.tool = "brush"
         self._active = False
         self._counter = 0
+        self._selected_region: Optional[ManualRegion] = None
+        self._drawing_rows: dict[int, QFrame] = {}
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -81,7 +94,8 @@ class ManualBlurPanel(QWidget):
 
         # ----------------------------------------------------------------- tools
         card = Card("Manual Blur")
-        card.add(label("Draw the area you want hidden, right on the video. Each drawing can have its own time range.", "Muted", wrap=True))
+        card.add(label("Left-drag to draw. Right-drag an existing area to move it. Each drawing can have its own time range.",
+                       "Muted", wrap=True))
         grid = QGridLayout()
         grid.setSpacing(8)
         self.group = QButtonGroup(self)
@@ -141,9 +155,18 @@ class ManualBlurPanel(QWidget):
 
         # ----------------------------------------------------------------- drawings
         self.list_card = Card("Your drawings")
-        self.list_body = QVBoxLayout()
+        self.list_container = QWidget()
+        self.list_body = QVBoxLayout(self.list_container)
+        self.list_body.setContentsMargins(0, 0, 0, 0)
         self.list_body.setSpacing(8)
-        self.list_card.add(self.list_body)
+        self.list_body.setSizeConstraint(QLayout.SetMinAndMaxSize)
+        self.list_scroll = QScrollArea()
+        self.list_scroll.setWidgetResizable(True)
+        self.list_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list_scroll.setMinimumHeight(190)
+        self.list_scroll.setMaximumHeight(390)
+        self.list_scroll.setWidget(self.list_container)
+        self.list_card.add(self.list_scroll)
         lay.addWidget(self.list_card)
         lay.addStretch(1)
 
@@ -156,6 +179,7 @@ class ManualBlurPanel(QWidget):
     def bind_plan(self, plan) -> None:
         self.plan = plan
         self._counter = 0
+        self._selected_region = None
         self.refresh()
 
     def _dims(self) -> tuple:
@@ -225,7 +249,9 @@ class ManualBlurPanel(QWidget):
         padx, pady = frac, frac * w / max(h, 1)
         bbox = (max(0.0, min(xs) - padx), max(0.0, min(ys) - pady), min(1.0, max(xs) + padx), min(1.0, max(ys) + pady))
         name = self._next_label("Drawing" if self.tool == "brush" else "Lasso")
-        self.plan.manual.append(self._make_region(bbox, self.tool, name, pts, frac))
+        region = self._make_region(bbox, self.tool, name, pts, frac)
+        self.plan.manual.append(region)
+        self._selected_region = region
         self.refresh()
         self.changed.emit()
 
@@ -234,26 +260,57 @@ class ManualBlurPanel(QWidget):
         if not w or self.plan is None:
             return
         name = self._next_label("Rectangle" if self.tool == "rect" else "Ellipse")
-        self.plan.manual.append(self._make_region((x1 / w, y1 / h, x2 / w, y2 / h), "rect" if self.tool == "rect" else "ellipse", name))
+        region = self._make_region((x1 / w, y1 / h, x2 / w, y2 / h), "rect" if self.tool == "rect" else "ellipse", name)
+        self.plan.manual.append(region)
+        self._selected_region = region
         self.refresh()
+        self.changed.emit()
+
+    def move_region(self, region: ManualRegion, dx: float, dy: float) -> None:
+        if self.plan is None or region not in self.plan.manual:
+            return
+        width, height, _duration = self._dims()
+        if not width or not height:
+            return
+
+        x1, y1, x2, y2 = region.box(width, height)
+        dx = max(-x1, min(float(dx), width - x2))
+        dy = max(-y1, min(float(dy), height - y2))
+        if not dx and not dy:
+            return
+
+        dx_fraction, dy_fraction = dx / width, dy / height
+        region.x1 += dx_fraction
+        region.x2 += dx_fraction
+        region.y1 += dy_fraction
+        region.y2 += dy_fraction
+        if region.points is not None:
+            region.points = [(x + dx_fraction, y + dy_fraction) for x, y in region.points]
+        region._masks.clear()
         self.changed.emit()
 
     def undo(self) -> None:
         if self.plan is not None and self.plan.manual:
-            self.plan.manual.pop()
+            removed = self.plan.manual.pop()
+            if self._selected_region is removed:
+                self._selected_region = self.plan.manual[-1] if self.plan.manual else None
             self.refresh()
             self.changed.emit()
 
     def clear(self) -> None:
         if self.plan is not None and self.plan.manual:
             self.plan.manual.clear()
+            self._selected_region = None
             self.refresh()
             self.changed.emit()
 
     # ------------------------------------------------------------------ drawings list
     def refresh(self) -> None:
         clear_layout(self.list_body)
+        self._drawing_rows.clear()
         regions: List[ManualRegion] = list(self.plan.manual) if self.plan is not None else []
+        if self._selected_region is not None and not any(region is self._selected_region for region in regions):
+            self._selected_region = None
         self.undo_btn.setEnabled(bool(regions))
         self.clear_btn.setEnabled(bool(regions))
         self.list_card.setVisible(True)
@@ -272,13 +329,37 @@ class ManualBlurPanel(QWidget):
             self.list_body.addWidget(holder)
             return
         for region in regions:
-            self.list_body.addWidget(self._row(region))
+            row = self._row(region)
+            self._drawing_rows[id(region)] = row
+            self.list_body.addWidget(row)
+        QTimer.singleShot(0, self._scroll_to_current_drawing)
+
+    def select_region(self, region: ManualRegion) -> None:
+        if self.plan is None or not any(item is region for item in self.plan.manual):
+            return
+        self._selected_region = region
+        for region_id, row in self._drawing_rows.items():
+            row.setProperty("selected", region_id == id(region))
+            row.style().unpolish(row)
+            row.style().polish(row)
+        self.changed.emit()
+        QTimer.singleShot(0, self._scroll_to_current_drawing)
+
+    def _scroll_to_current_drawing(self) -> None:
+        if self._selected_region is None:
+            scrollbar = self.list_scroll.verticalScrollBar()
+            scrollbar.setValue(scrollbar.maximum())
+            return
+        row = self._drawing_rows.get(id(self._selected_region))
+        if row is not None:
+            self.list_scroll.ensureWidgetVisible(row, 0, 12)
 
     def _row(self, region: ManualRegion) -> QWidget:
         _w, _h, duration = self._dims()
         shape = region.shape
         row = QFrame()
         row.setObjectName("DrawingRow")
+        row.setProperty("selected", region is self._selected_region)
         v = QVBoxLayout(row)
         v.setContentsMargins(12, 10, 12, 10)
         v.setSpacing(8)
@@ -353,6 +434,8 @@ class ManualBlurPanel(QWidget):
     def _delete(self, region) -> None:
         if self.plan is not None and region in self.plan.manual:
             self.plan.manual.remove(region)
+            if self._selected_region is region:
+                self._selected_region = self.plan.manual[-1] if self.plan.manual else None
             self.refresh()
             self.changed.emit()
 
@@ -364,5 +447,6 @@ class ManualBlurPanel(QWidget):
         out = []
         for region in self.plan.manual:
             if region.active(seconds):
-                out.append({"box": region.box(w, h), "label": region.label, "tool": region.shape})
+                out.append({"box": region.box(w, h), "label": region.label, "tool": region.shape, "region": region,
+                            "selected": region is self._selected_region})
         return out

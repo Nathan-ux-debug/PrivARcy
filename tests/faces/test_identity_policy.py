@@ -94,6 +94,21 @@ def test_book_thumbnail_and_summary():
     assert ident.thumbnail is not None and ident.thumbnail.shape[:2] == (96, 96) and ident.sightings == 1
 
 
+def test_preview_policy_updates_a_copy_of_the_processing_face_book():
+    p = policy()
+    frame = face_frame([(A, 50)])
+    face_id = p.identify(frame, A)
+    original = p.book.get(face_id)
+    sightings = original.sightings
+
+    preview = p.copy_for_preview()
+
+    assert preview.book is not p.book
+    assert preview.identify(frame, A) == face_id
+    assert original.sightings == sightings
+    assert preview.book.get(face_id).sightings == sightings + 1
+
+
 @pytest.mark.parametrize("raw,expected", [("auto", FaceMode.AUTO), ("SELECTED", FaceMode.SELECTED), ("every", FaceMode.EVERY), ("junk", FaceMode.AUTO)])
 def test_mode_parse(raw, expected):
     assert FaceMode.parse(raw) == expected

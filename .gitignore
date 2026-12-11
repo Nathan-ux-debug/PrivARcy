@@ -1,3 +1,4 @@
+
 # ==========================================
 # PYTHON
 # ==========================================
@@ -14,8 +15,11 @@ dist/
 .pytest_cache/
 .mypy_cache/
 .coverage
+coverage.xml
 htmlcov/
 .ruff_cache/
+.tox/
+.nox/
 
 # ==========================================
 # SECRETS AND CREDENTIALS
@@ -44,10 +48,10 @@ htmlcov/
 *.log
 
 # ==========================================
-# MODEL WEIGHTS
+# SECURITY SCAN REPORTS
 # ==========================================
-/models/*.pt
-/models/*.onnx
+gitleaks-report.json
+gitleaks-report-*.json
 
 # ==========================================
 # TEMPORARY FILES
@@ -56,6 +60,50 @@ htmlcov/
 *.temp
 *.bak
 *.part
+
+# ==========================================
+# ARCHIVES
+# ==========================================
+PrivARcy-UI-source.zip
+
+# ==========================================
+# FLUTTER
+# ==========================================
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+.flutter-plugins-dependencies
+
+# ==========================================
+# ANDROID / GRADLE
+# ==========================================
+.gradle/
+**/.gradle/
+local.properties
+**/local.properties
+android/key.properties
+**/key.properties
+android/app/debug/
+android/app/profile/
+android/app/release/
+**/android/app/debug/
+**/android/app/profile/
+**/android/app/release/
+
+# ==========================================
+# TEST OUTPUTS
+# ==========================================
+test-results/
+junit.xml
+
+# ==========================================
+# GENERATED APPLICATION FILES
+# ==========================================
+*.spec
+*.manifest
 
 # ==========================================
 # EDITORS AND OPERATING SYSTEM

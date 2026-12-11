@@ -63,6 +63,7 @@ class LiveSession:
         self.actual = None
         self.state = "starting"            # starting | live | reconnecting | stopped | error
         self.error: Optional[str] = None
+        self.fixed_zoom_applied: Optional[bool] = None
         self.output_path = Path(output_path) if output_path else None
         self.stats = {"frames": 0, "redacted": 0, "flagged": 0, "held": 0, "low_confidence": 0,
                       "dropped": 0, "masked": 0, "reconnects": 0}
@@ -81,6 +82,11 @@ class LiveSession:
         self._frame_stamps: deque = deque(maxlen=60)
         self._latencies: deque = deque(maxlen=60)
         self._writer = None
+        self._writer_fps = 0.0
+        self._writer_lock = threading.Lock()
+        self._record_started_at: Optional[float] = None
+        self._recorded_frame_index = -1
+        self._last_recorded_frame: Optional[np.ndarray] = None
         self._threads: List[threading.Thread] = []
 
         self.engine = FrameEngine(model, self.config, source_name=f"live-{self.source.display}", face_policy=face_policy,
@@ -98,8 +104,9 @@ class LiveSession:
         )
         if self.output_path is not None:
             self.output_path.parent.mkdir(parents=True, exist_ok=True)
+            self._writer_fps = min(self.actual[2], 30.0) or 15.0
             self._writer = cv2.VideoWriter(str(self.output_path), cv2.VideoWriter_fourcc(*"mp4v"),
-                                           min(self.actual[2], 30.0) or 15.0, (self.actual[0], self.actual[1]))
+                                           self._writer_fps, (self.actual[0], self.actual[1]))
             if not self._writer.isOpened():
                 self._capture.release()
                 self._fail("Could not create the recording file.")
@@ -133,6 +140,13 @@ class LiveSession:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
         cap.set(cv2.CAP_PROP_FPS, fps)
+        if self.source.kind == "local":
+            self.fixed_zoom_applied = bool(cap.set(cv2.CAP_PROP_ZOOM, 0))
+            if not self.fixed_zoom_applied:
+                logger.warning(
+                    "Camera %s did not accept a fixed-zoom request; disable auto-framing in the camera or Windows settings.",
+                    self.source.display,
+                )
 
     def _fail(self, message: str) -> None:
         self.state, self.error = "error", message
@@ -236,7 +250,7 @@ class LiveSession:
                         self._faces = [{"face_id": f.face_id, "label": f.label, "bbox": tuple(f.bbox), "blurred": f.blurred}
                                        for f in out.faces]
                 if self._writer is not None:
-                    self._writer.write(out_frame)
+                    self._record_frame(out_frame, captured_at)
         finally:
             if self.state in ("live", "reconnecting"):
                 self.state = "stopped"
@@ -255,6 +269,43 @@ class LiveSession:
             if record["status"] in ("auto_redacted", "pending"):
                 self.audit_log.append({"description": f"{record['label']} {record['status'].replace('_', ' ')} "
                                                       f"({record['confidence']:.0%})", "kind": record["label"].upper()})
+
+    def _record_frame(self, frame: np.ndarray, captured_at: float) -> None:
+        with self._writer_lock:
+            if self._writer is None:
+                return
+            if self._record_started_at is None:
+                self._record_started_at = captured_at
+                self._recorded_frame_index = 0
+                self._last_recorded_frame = frame.copy()
+                self._writer.write(frame)
+                return
+
+            frame_index = max(
+                self._recorded_frame_index + 1,
+                round((captured_at - self._record_started_at) * self._writer_fps),
+            )
+            last_frame = self._last_recorded_frame
+            assert last_frame is not None
+            for _ in range(self._recorded_frame_index + 1, frame_index):
+                self._writer.write(last_frame)
+            self._writer.write(frame)
+            self._recorded_frame_index = frame_index
+            self._last_recorded_frame = frame.copy()
+
+    def _finish_recording(self, stopped_at: float) -> None:
+        with self._writer_lock:
+            if self._writer is None:
+                return
+            if self._record_started_at is not None and self._last_recorded_frame is not None:
+                final_index = max(
+                    self._recorded_frame_index,
+                    round((stopped_at - self._record_started_at) * self._writer_fps),
+                )
+                for _ in range(self._recorded_frame_index + 1, final_index + 1):
+                    self._writer.write(self._last_recorded_frame)
+            self._writer.release()
+            self._writer = None
 
     # ------------------------------------------------------------------ public API
     def latest_frame(self) -> Optional[np.ndarray]:
@@ -296,6 +347,7 @@ class LiveSession:
         }
 
     def stop(self) -> None:
+        stopped_at = time.perf_counter()
         self._stop.set()
         with self._cond:
             self._cond.notify_all()
@@ -306,8 +358,6 @@ class LiveSession:
             if getattr(self, "_capture", None) is not None:
                 self._capture.release()
         finally:
-            if self._writer is not None:
-                self._writer.release()
-                self._writer = None
+            self._finish_recording(stopped_at)
             if self.state != "error":
                 self.state = "stopped"

@@ -8,12 +8,17 @@ import os
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import cv2
 import pytest
-from PyQt5.QtCore import QObject, pyqtSignal
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtCore import QEvent, QObject, QPointF, Qt, pyqtSignal
+from PyQt5.QtGui import QKeyEvent, QMouseEvent
+from PyQt5.QtWidgets import QApplication, QCheckBox, QWidget
 
+from privarcy.app import theme
+from privarcy.app.canvas import FrameCanvas
 from tests.pipeline.test_live_faces import Cap
 from tests.support.fakes import FakeYolo, gradient_frame
 
@@ -83,6 +88,101 @@ def shot(win, name):
     win.grab().save(str(SHOTS / f"{name}.png"))
 
 
+def test_processing_worker_coalesces_scrub_preview_requests(qapp):
+    from privarcy.app.workers import ProcessingWorker
+
+    frame = gradient_frame(16, 12)
+
+    class Preview:
+        def analyze(self, _frame, frame_number):
+            return frame_number
+
+    class Service:
+        def run_job(self, _path, **callbacks):
+            callbacks["on_processed_frame"](frame, 1, 5)
+            callbacks["on_frame"](1, 5)
+            return object()
+
+    worker = ProcessingWorker(Service(), "video.mp4", preview_engine=Preview())
+    received = []
+    worker.preview_ready.connect(lambda number, result: received.append((number, result)))
+    worker.request_preview(frame, 2)
+    worker.request_preview(frame, 4)
+    worker.run()
+
+    number, latest = worker.latest_processed_frame()
+    assert number == 1 and latest is frame
+    assert received == [(4, 4)]
+
+
+def test_button_sounds_use_hover_and_click_feedback(qapp):
+    from PyQt5.QtWidgets import QPushButton
+
+    from privarcy.app.sound_feedback import ButtonSoundFeedback
+
+    feedback = ButtonSoundFeedback(qapp)
+    assert feedback._hover_sound.source().toLocalFile().endswith("hover_primary.wav")
+    assert feedback._click_sound.source().toLocalFile().endswith("click_primary.wav")
+    hover_sound, click_sound = Mock(), Mock()
+    feedback._hover_sound = hover_sound
+    feedback._click_sound = click_sound
+    button = QPushButton()
+    try:
+        feedback.eventFilter(button, QEvent(QEvent.Enter))
+        feedback.eventFilter(
+            button,
+            QMouseEvent(QEvent.MouseButtonRelease, QPointF(), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier),
+        )
+        feedback.eventFilter(
+            button,
+            QKeyEvent(QEvent.KeyPress, Qt.Key_Space, Qt.NoModifier),
+        )
+        feedback.eventFilter(
+            button,
+            QKeyEvent(QEvent.KeyPress, Qt.Key_Space, Qt.NoModifier, "", True, 2),
+        )
+
+        assert hover_sound.play.call_count == 1
+        assert click_sound.play.call_count == 2
+        feedback.set_hover_volume(0)
+        feedback.eventFilter(button, QEvent(QEvent.Enter))
+        feedback.eventFilter(
+            button,
+            QMouseEvent(QEvent.MouseButtonRelease, QPointF(), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier),
+        )
+        assert hover_sound.play.call_count == 1
+        assert click_sound.play.call_count == 3
+        feedback.set_click_volume(0)
+        feedback.eventFilter(
+            button,
+            QMouseEvent(QEvent.MouseButtonRelease, QPointF(), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier),
+        )
+        assert click_sound.play.call_count == 3
+        feedback.set_click_volume(40)
+    finally:
+        qapp.removeEventFilter(feedback)
+        feedback._cleanup()
+        feedback.deleteLater()
+
+
+def test_saved_sound_volume_migrates_legacy_toggles(tmp_path):
+    from PyQt5.QtCore import QSettings
+
+    from privarcy.app.sound_feedback import saved_sound_volume
+
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat)
+    settings.setValue("hover_sounds", False)
+    settings.setValue("click_sounds", True)
+    assert saved_sound_volume(settings, "hover_sound_volume", "hover_sound_enabled", "hover_sounds", 12) == 0
+    assert saved_sound_volume(settings, "click_sound_volume", "click_sound_enabled", "click_sounds", 16) == 16
+    settings.setValue("hover_sound_volume", 45)
+    assert saved_sound_volume(settings, "hover_sound_volume", "hover_sound_enabled", "hover_sounds", 12) == 45
+    settings.setValue("hover_sound_enabled", False)
+    assert saved_sound_volume(settings, "hover_sound_volume", "hover_sound_enabled", "hover_sounds", 12) == 0
+    settings.setValue("hover_sound_enabled", True)
+    assert saved_sound_volume(settings, "hover_sound_volume", "hover_sound_enabled", "hover_sounds", 12) == 45
+
+
 def test_starts_with_two_mode_cards_and_no_face_registry(qapp, window):
     assert window.top_stack.currentIndex() == 2
     assert "Face Registry" not in window.nav_buttons and "Face Registry" not in window.pages
@@ -115,6 +215,20 @@ def test_settings_hover_menu_opens_navigates_and_closes(qapp, window):
     menu.items["classes"].click()
     pump(qapp, 0.05)
     assert window.current == "Settings" and not menu.isVisible()
+    settings_page = window.pages["Settings"]
+    sound_feedback = Mock()
+    window.sound_feedback = sound_feedback
+    for toggle, setting, setter, volume in (
+        (settings_page.hover_sounds, "hover_sound_enabled", sound_feedback.set_hover_volume, 12),
+        (settings_page.click_sounds, "click_sound_enabled", sound_feedback.set_click_volume, 16),
+    ):
+        previous = toggle.isChecked()
+        toggle.setChecked(not previous)
+        assert window.settings.value(setting, type=bool) == (not previous)
+        setter.assert_called_with(volume if not previous else 0)
+        toggle.setChecked(previous)
+        setter.assert_called_with(volume if previous else 0)
+    window.sound_feedback = None
     window.profile_hover.show()
     assert window.profile_menu.isVisible() and {"prefs", "about", "docs", "changelog", "diag"} <= set(window.profile_menu.items)
     shot(window, "03_profile_menu")
@@ -158,6 +272,38 @@ def test_sidebar_collapse_and_expand(qapp, window):
     assert window.sidebar.width() >= 260 and "Dashboard" in window.nav_buttons["Dashboard"].text()
 
 
+def test_review_badge_remains_visible_when_sidebar_is_collapsed(qapp, window, monkeypatch):
+    monkeypatch.setattr(window.service, "overview", lambda: {"pending_review": 7})
+    window.refresh_badges()
+    badge = window.review_badge
+    assert badge.isVisible() and badge.text() == "7"
+    window.set_collapsed(True, animate=False)
+    assert badge.isVisible() and badge.text() == "7"
+    assert badge.geometry().right() <= window.nav_buttons["Review Queue"].rect().right()
+    monkeypatch.setattr(window.service, "overview", lambda: {"pending_review": 0})
+    window.refresh_badges()
+    assert not badge.isVisible()
+    window.set_collapsed(False, animate=False)
+
+
+def test_legacy_every_face_default_is_migrated_to_auto(qapp, window, tmp_path):
+    from PyQt5.QtCore import QSettings
+
+    from privarcy.app.shell import MainWindow
+
+    settings = QSettings(str(tmp_path / "legacy.ini"), QSettings.IniFormat)
+    settings.setValue("default_face_mode", "every")
+    migrated = MainWindow(autoload=False, settings=settings)
+    migrated._reveal(window.service)
+
+    assert migrated.default_face_mode == "auto"
+    assert settings.value("default_face_mode") == "auto"
+    assert migrated.pages["Video Processing"].mode.current() == "auto"
+
+    migrated.service = None
+    migrated.close()
+
+
 def test_invalid_video_gives_clear_error(qapp, window, tmp_path):
     bad = tmp_path / "x.mp4"
     bad.write_bytes(b"nope")
@@ -171,6 +317,8 @@ def test_editor_preview_responds_instantly_to_every_option_without_new_inference
     src = make_video(tmp_path / "clip.mp4")
     window.open_video(str(src))
     page = window.pages["Video Processing"]
+    assert page.canvas.minimumHeight() >= 600
+    assert page.scan_worker is not None and page._playing
     assert pump(qapp, until=lambda: page.analysis is not None, timeout=30), "scan + analysis did not finish"
     assert len(page.policy.book.identities()) == 2 and len(page._tiles) == 2
     shot(window, "04_editor_auto")
@@ -187,8 +335,8 @@ def test_editor_preview_responds_instantly_to_every_option_without_new_inference
     page.chips["credit_card"].setChecked(False)                              # chip off -> card no longer redacted
     assert window.service.config.enabled_classes.isdisjoint({"credit_card"})
     page.chips["credit_card"].setChecked(True)
-    page.mode.set_current("every")                                           # every face: selection ignored
-    assert region_is_masked(FACE_A) and region_is_masked(FACE_B)
+    assert list(page.mode.buttons) == ["auto", "selected"]
+    assert sum(region_is_masked(b) for b in (FACE_A, FACE_B)) == 1           # Auto respects the chosen visible face
     page.mode.set_current("selected")
     assert not region_is_masked(FACE_A) and not region_is_masked(FACE_B)     # nobody selected yet
     page._tile_clicked(first)
@@ -198,11 +346,72 @@ def test_editor_preview_responds_instantly_to_every_option_without_new_inference
     shot(window, "05_editor_selected")
 
 
+def test_completed_video_job_cannot_be_started_again(qapp, window, monkeypatch):
+    from privarcy.app.pages.video import VideoPage
+
+    calls = []
+
+    def finish_job(_path, **callbacks):
+        calls.append(1)
+        frame = gradient_frame(64, 48)
+        callbacks["on_processed_frame"](frame, 1, 1)
+        callbacks["on_frame"](1, 1)
+        return SimpleNamespace(
+            cancelled=False, frames=1, redactions=0, detections=[], warnings=[], summary={},
+            output_path="", processing_time=0.01, avg_fps=100,
+        )
+
+    monkeypatch.setattr(window.service, "run_job", finish_job)
+    page = VideoPage(window)
+    page.video_path = "mock-video.mp4"
+    page.preview = object()
+    page.start_btn.setEnabled(True)
+    page.start()
+    assert pump(qapp, until=lambda: page.worker is None, timeout=5)
+
+    assert page.start_btn.text() == "Completed"
+    assert not page.start_btn.isEnabled()
+    assert page.canvas._size == (64, 48)
+    page.start_btn.click()
+    assert len(calls) == 1
+    page.close()
+
+
+def test_processing_scrub_queues_analysis_without_showing_raw_frame(qapp, window, tmp_path):
+    from privarcy.app.pages.video import VideoPage
+
+    source = make_video(tmp_path / "scrub.mp4", frames=3)
+    requests = []
+    page = VideoPage(window)
+    page.video_path = str(source)
+    page.info = window.service.validate_video(str(source))
+    page.preview = object()
+    page.frame_index = 1
+    page._follow_processing = False
+    page.worker = SimpleNamespace(request_preview=lambda frame, index: requests.append((frame, index)))
+
+    page._load_frame()
+    assert pump(qapp, until=lambda: bool(requests), timeout=5)
+    assert pump(qapp, until=lambda: page._frame_read_worker is None, timeout=5)
+    frame, index = requests[0]
+
+    assert index == 1 and frame is not None
+    assert page.canvas._size == (0, 0)
+    assert page.canvas.busy_text == "Waiting for redacted preview…"
+    assert page.worker is not None
+    page.worker = None
+    page.shutdown()
+    page.close()
+
+
 def test_manual_blur_in_the_editor(qapp, window, tmp_path):
     window.open_video(str(make_video(tmp_path / "manual.mp4", frames=3)))
     page = window.pages["Video Processing"]
-    assert pump(qapp, until=lambda: page.analysis is not None, timeout=30), "manual preview did not load"
+    assert page._playing
     page.tabs.set_current("manual")
+    page.canvas.mark_move_started.emit()
+    assert not page._playing
+    assert pump(qapp, until=lambda: page.analysis is not None, timeout=30), "manual preview did not load"
     page._region_drawn(10, 10, 100, 40)
     assert len(page.plan.manual) == 1 and page.stack.currentIndex() == 1
     page.method.buttons["Pixelate"].click()
@@ -249,7 +458,9 @@ def test_dashboard_and_history_show_real_job(qapp, window):
 def test_review_confirm_logs_and_updates_video(qapp, window):
     window.navigate("Review Queue"); pump(qapp, 0.2)
     page = window.pages["Review Queue"]
+    assert page.list_card.minimumHeight() >= 600 and page.detail.minimumHeight() >= 600
     assert len(page.items) == 1 and page.current["label"] == "id_card"
+    assert all(isinstance(check, QCheckBox) for check in page._review_checks.values())
     assert page.confirm_btn.isEnabled()
     shot(window, "06_review")
     page.note.setText("looks like a real ID")
@@ -263,20 +474,26 @@ def test_review_confirm_logs_and_updates_video(qapp, window):
 
 
 
-def test_corrections_page_proposal_flow(qapp, window):
+def test_corrections_page_is_central_decision_history(qapp, window):
     svc = window.service
-    for i in range(12):
-        svc.correction_db.record_decision(f"s:{i}", [1, 2, 3, 4], "accepted", "credit_card", 0.62 + i * 0.01)
+    svc.correction_db.record_decision("confirmed:1", [1, 2, 3, 4], "accepted", "credit_card", 0.92)
+    svc.correction_db.record_decision("rejected:1", [4, 3, 2, 1], "rejected", "face", 0.41)
     window.navigate("Correction Log"); pump(qapp, 0.2)
     page = window.pages["Correction Log"]
     shot(window, "10_corrections")
-    data = svc.rule_proposals()
-    assert [i["proposal"].class_name for i in data["items"]] == ["credit_card"]
-    v = svc.approve_proposal(data["items"][0]["proposal"], data["items"][0]["validation"])
-    assert svc.config.class_auto_redact_confidence == {"credit_card": 0.6}
-    svc.rollback_rules(0)
-    assert svc.config.class_auto_redact_confidence == {}
-    page.on_show()
+    assert not hasattr(page, "rules_card")
+    assert [page.table.horizontalHeaderItem(i).text() for i in range(6)][0] == "Date/Time"
+    assert all(
+        page.table.item(row, column).textAlignment() == Qt.AlignCenter
+        for row in range(page.table.rowCount())
+        for column in range(page.table.columnCount())
+    )
+    decisions = {
+        page.table.item(row, 2).text(): page.table.item(row, 2).foreground().color().name()
+        for row in range(page.table.rowCount())
+    }
+    assert decisions["Confirmed"] == theme.OK.lower()
+    assert decisions["Rejected"] == theme.DANGER.lower()
 
 
 
@@ -316,6 +533,78 @@ def test_live_page_lifecycle_face_selection_and_recording(qapp, window, mock_cam
     page.stop_btn.click()
     assert page.session is None and window.service.live_session is None and page.start_btn.isEnabled()
     assert window.service.last_live_recording and Path(window.service.last_live_recording).exists()
+
+
+def test_live_phone_controls_only_appear_for_phone_source(qapp, window):
+    window.navigate("Live Camera")
+    page = window.pages["Live Camera"]
+    assert page.trusted_phones_card.isHidden()
+    assert not hasattr(page, "full_btn")
+
+    page.kind.set_current("phone")
+    assert not page.trusted_phones_card.isHidden()
+    page.kind.set_current("network")
+    assert page.trusted_phones_card.isHidden()
+    page.kind.set_current("local")
+
+
+def test_history_select_all_checks_and_unchecks_available_jobs(qapp, window, monkeypatch):
+    jobs = [
+        SimpleNamespace(
+            job_id=f"job-{index}", source_name=f"video-{index}.mp4", created_at=time.time(),
+            width=640, height=480, frames_processed=10, total_frames=10, processing_time=0,
+            avg_fps=0, detections=0, redactions=0, pending_review=0, error="",
+            warnings=[], output_path="", status="completed",
+        )
+        for index in range(2)
+    ]
+    monkeypatch.setattr(window.service, "get_history", lambda _limit: jobs)
+    window.navigate("History & Outputs")
+    page = window.pages["History & Outputs"]
+    assert len(page._job_checks) == 2
+    assert all(isinstance(check, QCheckBox) for check in page._job_checks.values())
+    page.select_all_btn.click()
+    assert all(check.isChecked() for check in page._job_checks.values())
+    assert page.delete_selected_btn.isEnabled()
+    page.select_all_btn.click()
+    assert not any(check.isChecked() for check in page._job_checks.values())
+    assert not page.delete_selected_btn.isEnabled()
+
+
+def test_review_queue_select_all_selects_visible_items(qapp, window, monkeypatch):
+    items = [
+        {
+            "id": f"review-{index}", "job_id": "job-1", "job_name": "clip.mp4", "label": "id_card",
+            "frame": index, "time": "00:00:01", "bbox": (1, 2, 30, 40), "confidence": 0.7,
+            "image_path": "",
+        }
+        for index in range(2)
+    ]
+    monkeypatch.setattr(window.service, "pending_review_items", lambda: items)
+    window.navigate("Review Queue")
+    page = window.pages["Review Queue"]
+    assert page.list.count() == 2
+    assert all(isinstance(check, QCheckBox) for check in page._review_checks.values())
+    page.select_all_btn.click()
+    assert page._selected_ids == {"review-0", "review-1"}
+    assert page.confirm_selected_btn.isEnabled()
+    page.select_all_btn.click()
+    assert not page._selected_ids
+    assert not page.confirm_selected_btn.isEnabled()
+
+
+def test_fullscreen_canvas_cover_fills_side_bars(qapp):
+    canvas = FrameCanvas()
+    canvas.resize(1600, 900)
+    canvas.set_frame(gradient_frame(640, 480))
+
+    fitted = canvas.image_rect()
+    assert fitted.left() > 0 and fitted.right() < canvas.width()
+
+    canvas.set_cover(True)
+    covered = canvas.image_rect()
+    assert covered.left() <= 0 and covered.right() >= canvas.width()
+    assert covered.top() < 0 and covered.bottom() > canvas.height()
 
 
 def test_live_camera_error_is_shown_and_never_leaks_the_password(qapp, window, monkeypatch):
@@ -360,11 +649,11 @@ def test_settings_save_changes_backend_and_persist(qapp, window):
     page = window.pages["Settings"]
     window.navigate("Settings")
     page.method.setCurrentText("Pixelate")
-    page.face_mode.setCurrentIndex(page.face_mode.findData("every"))
+    page.face_mode.setCurrentIndex(page.face_mode.findData("selected"))
     page.class_boxes["screen"].setChecked(False)
     page.save()
     cfg = window.service.config
-    assert cfg.redaction_method == "Pixelate" and "screen" not in cfg.enabled_classes and window.default_face_mode == "every"
+    assert cfg.redaction_method == "Pixelate" and "screen" not in cfg.enabled_classes and window.default_face_mode == "selected"
     assert str(window.settings.value("redaction_method")) == "Pixelate"
     page.method.setCurrentText("Solid Mask"); page.class_boxes["screen"].setChecked(True)
     page.face_mode.setCurrentIndex(page.face_mode.findData("auto")); page.save()

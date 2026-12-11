@@ -147,6 +147,30 @@ class FaceBook:
         with self._lock:
             return sorted(self._identities.values(), key=lambda i: i.face_id)
 
+    def copy(self) -> "FaceBook":
+        copied = FaceBook(
+            self.embedder,
+            label_prefix=self.label_prefix,
+            id_prefix=self.id_prefix,
+            max_exemplars=self.max_exemplars,
+            label_sep=self.label_sep,
+        )
+        with self._lock:
+            copied._identities = {
+                face_id: FaceIdentity(
+                    face_id=ident.face_id,
+                    label=ident.label,
+                    exemplars=[example.copy() for example in ident.exemplars],
+                    first_frame=ident.first_frame,
+                    last_frame=ident.last_frame,
+                    sightings=ident.sightings,
+                    thumbnail=ident.thumbnail.copy() if ident.thumbnail is not None else None,
+                    thumb_area=ident.thumb_area,
+                )
+                for face_id, ident in self._identities.items()
+            }
+        return copied
+
     def __len__(self) -> int:
         return len(self._identities)
 

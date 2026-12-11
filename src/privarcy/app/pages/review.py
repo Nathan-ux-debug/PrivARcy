@@ -9,8 +9,16 @@ from __future__ import annotations
 from PyQt5.QtCore import QSize, Qt, QTimer
 from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QHBoxLayout,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
     QSizePolicy,
-    QComboBox, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
 from ..widgets import Banner, Card, EmptyState, ImageLabel, Page, Pill, button, clear_layout, label
@@ -27,6 +35,8 @@ class ReviewPage(Page):
         self.items: list[dict] = []
         self.current: dict | None = None
         self.worker = None
+        self._selected_ids: set[str] = set()
+        self._review_checks: dict[str, QCheckBox] = {}
 
         self.banner = Banner()
         self.body.addWidget(self.banner)
@@ -44,14 +54,25 @@ class ReviewPage(Page):
         self.count_pill = Pill("0 pending", "neutral")
         top.addWidget(self.count_pill)
         self.body.addLayout(top)
+        selection = QHBoxLayout()
+        self.select_all_btn = button("Select all", "", callback=self._toggle_select_all)
+        self.confirm_selected_btn = button("Confirm selected", "Primary", callback=lambda: self._decide_selected("confirmed"))
+        self.reject_selected_btn = button("Reject selected", "Danger", callback=lambda: self._decide_selected("rejected"))
+        for control in (self.select_all_btn, self.confirm_selected_btn, self.reject_selected_btn):
+            selection.addWidget(control)
+            control.setVisible(False)
+        selection.addStretch()
+        self.body.addLayout(selection)
 
         cols = QHBoxLayout()
         cols.setSpacing(18)
         self.list_card = Card("Pending", padding=14)
+        self.list_card.setFixedHeight(600)
         self.list = QListWidget()
         self.list.setObjectName("ReviewList")
         self.list.setIconSize(QSize(64, 48))
-        self.list.setMinimumHeight(540)
+        self.list.setMinimumHeight(0)
+        self.list.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.list.setSpacing(6)
         self.list.currentRowChanged.connect(self._select)
         self.list_card.add(self.list)
@@ -60,6 +81,7 @@ class ReviewPage(Page):
         cols.addWidget(self.list_card, 4, Qt.AlignTop)
 
         self.detail = Card("Detection", padding=18)
+        self.detail.setMinimumHeight(600)
         self.crop = ImageLabel("Select an item")
         self.crop.setMinimumHeight(260)
         self.crop.setObjectName("ReviewCrop")
@@ -75,7 +97,7 @@ class ReviewPage(Page):
         self.detail.add(self.note)
         row = QHBoxLayout()
         self.confirm_btn = button("Confirm — redact", "Primary", "check", callback=lambda: self._decide("confirmed"))
-        self.reject_btn = button("Reject — leave visible", "", "x", callback=lambda: self._decide("rejected"))
+        self.reject_btn = button("Reject — leave visible", "Danger", "x", callback=lambda: self._decide("rejected"))
         self.skip_btn = button("Skip", "Ghost", callback=self._skip)
         row.addWidget(self.confirm_btn)
         row.addWidget(self.reject_btn)
@@ -112,6 +134,8 @@ class ReviewPage(Page):
     def _populate(self) -> None:
         self.list.blockSignals(True)
         self.list.clear()
+        self._selected_ids.clear()
+        self._review_checks.clear()
         visible = self._visible_items()
         for it in visible:
             row = QListWidgetItem()
@@ -130,6 +154,81 @@ class ReviewPage(Page):
         else:
             self.current = None
             self._show_item(None)
+        self._selection_changed()
+
+    def _selection_changed(self, _checked=None) -> None:
+        total = self.list.count()
+        selected = len(self._selected_ids)
+        has_items = total > 0
+        self.select_all_btn.setVisible(has_items)
+        self.confirm_selected_btn.setVisible(has_items)
+        self.reject_selected_btn.setVisible(has_items)
+        self.select_all_btn.setText("Deselect all" if has_items and selected == total else "Select all")
+        self.confirm_selected_btn.setText(f"Confirm selected ({selected})")
+        self.reject_selected_btn.setText(f"Reject selected ({selected})")
+        self.confirm_selected_btn.setEnabled(selected > 0 and self.worker is None)
+        self.reject_selected_btn.setEnabled(selected > 0 and self.worker is None)
+
+    def _toggle_select_all(self) -> None:
+        visible_ids = {item["id"] for item in self._visible_items()}
+        select = not visible_ids.issubset(self._selected_ids)
+        self._selected_ids = visible_ids if select else set()
+        for item_id, check in self._review_checks.items():
+            check.blockSignals(True)
+            check.setChecked(item_id in self._selected_ids)
+            check.blockSignals(False)
+        self._selection_changed()
+
+    def _selected_items(self) -> list[dict]:
+        items_by_id = {item["id"]: item for item in self._visible_items()}
+        return [item for item_id, item in items_by_id.items() if item_id in self._selected_ids]
+
+    def _decide_selected(self, decision: str) -> None:
+        selected = self._selected_items()
+        if not selected or self.worker is not None:
+            return
+        verb = "confirm and redact" if decision == "confirmed" else "reject and leave visible"
+        answer = QMessageBox.question(
+            self,
+            f"{verb.title()} selected detections",
+            f"{verb.capitalize()} {len(selected)} selected detection(s)?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self._set_actions(False)
+        self.banner.show_message(f"Processing {len(selected)} selected decision(s)…", "info")
+        self.worker = FuncWorker(self._resolve_selected, selected, decision)
+        self.worker.done.connect(lambda completed: self._selected_decided(decision, completed))
+        self.worker.error.connect(self._selected_failed)
+        self.worker.finished.connect(self._selected_finished)
+        self._selection_changed()
+        self.worker.start()
+
+    def _resolve_selected(self, items: list[dict], decision: str) -> int:
+        completed = 0
+        for item in items:
+            self.app.service.resolve_review_item(item, decision)
+            completed += 1
+        return completed
+
+    def _selected_decided(self, decision: str, completed: int) -> None:
+        result = "confirmed and redacted" if decision == "confirmed" else "rejected"
+        self.banner.show_message(f"{completed} selected detection(s) {result}.", "ok")
+        self.app.refresh_badges()
+
+    def _selected_failed(self, message: str) -> None:
+        self.banner.show_message(
+            f"Could not finish the selected decisions: {message}. Earlier decisions may have completed; the queue will refresh.",
+            "danger",
+        )
+
+    def _selected_finished(self) -> None:
+        self.worker = None
+        self.on_show()
+        self._set_actions(self.current is not None)
+        self._selection_changed()
 
     def _row_widget(self, it: dict) -> QWidget:
         w = QWidget()
@@ -137,6 +236,11 @@ class ReviewPage(Page):
         lay = QHBoxLayout(w)
         lay.setContentsMargins(10, 9, 10, 9)
         lay.setSpacing(12)
+        check = QCheckBox()
+        check.setAccessibleName(f"Select {it['label']} in frame {it['frame']}")
+        check.toggled.connect(lambda checked, item_id=it["id"]: self._set_review_selected(item_id, checked))
+        self._review_checks[it["id"]] = check
+        lay.addWidget(check)
         thumb = QLabel_pixmap(it.get("image_path"))
         lay.addWidget(thumb)
         col = QVBoxLayout()
@@ -147,6 +251,13 @@ class ReviewPage(Page):
         lay.addLayout(col, 1)
         lay.addWidget(Pill(f"{it['confidence']:.0%}", "warn"))
         return w
+
+    def _set_review_selected(self, item_id: str, selected: bool) -> None:
+        if selected:
+            self._selected_ids.add(item_id)
+        else:
+            self._selected_ids.discard(item_id)
+        self._selection_changed()
 
     def _select(self, row: int) -> None:
         visible = self._visible_items()
@@ -189,8 +300,7 @@ class ReviewPage(Page):
 
     def _fit_detail(self) -> None:
         """The detail card must never be shorter than its content (the rows are added after the first layout pass)."""
-        self.detail.setMinimumHeight(0)
-        self.detail.setMinimumHeight(self.detail.minimumSizeHint().height())
+        self.detail.setMinimumHeight(max(600, self.detail.minimumSizeHint().height()))
 
     def _set_actions(self, on: bool) -> None:
         for b in (self.confirm_btn, self.reject_btn, self.skip_btn, self.note):

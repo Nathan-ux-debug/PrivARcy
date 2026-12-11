@@ -209,12 +209,14 @@ class BackendService:
         return info
 
     def run_job(self, video_path: str, on_frame=None, on_detections=None, on_flagged=None, on_redactions=None,
-                plan: Optional[EditPlan] = None, face_policy: Optional[FacePolicy] = None) -> JobResult:
+                plan: Optional[EditPlan] = None, face_policy: Optional[FacePolicy] = None,
+                cancel_requested: Optional[Callable[[], bool]] = None, on_processed_frame=None) -> JobResult:
         self._get_model("offline")
         self.job_runner = JobRunner(self.pipeline, self.storage)
         try:
             return self.job_runner.run(video_path, config=self.config, on_frame=on_frame, on_detections=on_detections,
-                                       on_flagged=on_flagged, on_redactions=on_redactions, plan=plan, face_policy=face_policy)
+                                       on_flagged=on_flagged, on_redactions=on_redactions, plan=plan, face_policy=face_policy,
+                                       cancel_requested=cancel_requested, on_processed_frame=on_processed_frame)
         finally:
             self.job_runner = None
 

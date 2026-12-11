@@ -1,56 +1,68 @@
-"""Soft, non-blocking click feedback for desktop buttons."""
+"""Soft, non-blocking hover and click feedback for desktop buttons."""
 
 from __future__ import annotations
 
-import math
-import os
-import struct
-import tempfile
-import wave
+from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QObject, Qt, QUrl
 from PyQt5.QtMultimedia import QSoundEffect
 from PyQt5.QtWidgets import QAbstractButton
 
 
+def saved_sound_volume(settings, volume_key: str, toggle_key: str, legacy_key: str, default: int) -> int:
+    value = settings.value(volume_key, None)
+    enabled = settings.value(toggle_key, None)
+    if enabled is not None:
+        if not settings.value(toggle_key, False, type=bool):
+            return 0
+        if value is None or int(value) <= 0:
+            return default
+        return max(0, min(100, int(value)))
+    if value is not None:
+        return max(0, min(100, int(value)))
+    return default if settings.value(legacy_key, True, type=bool) else 0
+
+
 class ButtonSoundFeedback(QObject):
     def __init__(self, app) -> None:
         super().__init__(app)
-        handle, self._path = tempfile.mkstemp(prefix="privarcy-click-", suffix=".wav")
-        os.close(handle)
-        self._write_sound(self._path)
-        self._sound = QSoundEffect(self)
-        self._sound.setSource(QUrl.fromLocalFile(self._path))
-        self._sound.setVolume(0.12)
+        assets = Path(__file__).with_name("assets")
+        self._hover_volume = 12
+        self._click_volume = 16
+        self._hover_sound = self._load_sound(assets / "hover_primary.wav", self._hover_volume)
+        self._click_sound = self._load_sound(assets / "click_primary.wav", self._click_volume)
         app.installEventFilter(self)
         app.aboutToQuit.connect(self._cleanup)
 
-    @staticmethod
-    def _write_sound(path: str) -> None:
-        rate = 22050
-        samples = []
-        for i in range(int(rate * 0.065)):
-            t = i / rate
-            envelope = min(1.0, t * 180) * max(0.0, 1.0 - t / 0.065)
-            tone = math.sin(2 * math.pi * 660 * t) + 0.35 * math.sin(2 * math.pi * 990 * t)
-            samples.append(struct.pack("<h", int(6500 * envelope * tone)))
-        with wave.open(path, "wb") as sound_file:
-            sound_file.setnchannels(1)
-            sound_file.setsampwidth(2)
-            sound_file.setframerate(rate)
-            sound_file.writeframes(b"".join(samples))
+    def set_hover_volume(self, volume: int) -> None:
+        self._hover_volume = max(0, min(100, int(volume)))
+        self._hover_sound.setVolume(self._hover_volume / 100)
+
+    def set_click_volume(self, volume: int) -> None:
+        self._click_volume = max(0, min(100, int(volume)))
+        self._click_sound.setVolume(self._click_volume / 100)
+
+    def _load_sound(self, path: Path, volume: int) -> QSoundEffect:
+        sound = QSoundEffect(self)
+        sound.setSource(QUrl.fromLocalFile(str(path)))
+        sound.setVolume(volume / 100)
+        return sound
 
     def eventFilter(self, obj, event) -> bool:
         if isinstance(obj, QAbstractButton) and obj.isEnabled():
             mouse_click = event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton
-            keyboard_click = event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space)
-            if mouse_click or keyboard_click:
-                self._sound.play()
+            keyboard_click = (
+                event.type() == QEvent.KeyPress
+                and event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space)
+                and not event.isAutoRepeat()
+            )
+            if event.type() == QEvent.Enter:
+                if self._hover_volume:
+                    self._hover_sound.play()
+            elif self._click_volume and (mouse_click or keyboard_click):
+                self._click_sound.play()
         return False
 
     def _cleanup(self) -> None:
-        self._sound.stop()
-        try:
-            os.remove(self._path)
-        except FileNotFoundError:
-            pass
+        self._hover_sound.stop()
+        self._click_sound.stop()

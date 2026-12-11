@@ -54,19 +54,7 @@ def rgba(hex_color: str, alpha: float) -> str:
     return f"rgba({r}, {g}, {b}, {alpha})"
 
 
-def _check_png() -> str:
-    """Write the white tick used inside checked checkboxes (QSS needs a file path)."""
-    import os
-    import tempfile
-    from .icons import make_pixmap
-
-    path = os.path.join(tempfile.gettempdir(), "privarcy_check.png").replace("\\", "/")
-    make_pixmap("check", "#FFFFFF", 14).save(path, "PNG")
-    return path
-
-
 def _base_stylesheet() -> str:
-    check = _check_png()
     return f"""
 * {{ font-family: {FONT}; font-size: 13px; color: {TEXT}; }}
 QMainWindow, QWidget#Root {{ background: {BG}; }}
@@ -107,17 +95,20 @@ QFrame#Row {{ background: transparent; border: none; border-bottom: 1px solid #F
 QFrame#Divider {{ background: {BORDER}; max-height: 1px; min-height: 1px; border: none; }}
 QFrame#VDivider {{ background: {BORDER}; max-width: 1px; min-width: 1px; border: none; }}
 QFrame#Preview {{ background: #0B0C0F; border: 1px solid {BORDER}; border-radius: 8px; }}
+QFrame#LiveFullscreenCard {{ background: #0B0C0F; border: none; border-radius: 0; }}
 QLabel#PreviewText {{ color: #8C93A0; background: transparent; }}
 
 /* ---------- buttons ---------- */
 QPushButton {{ border-radius: 8px; padding: 7px 14px; border: 1px solid {BORDER_STRONG}; background: white; color: {TEXT}; }}
 QPushButton:hover {{ background: #F6F6F9; }}
 QPushButton:disabled {{ color: {TEXT_FAINT}; background: #F6F6F9; border-color: {BORDER}; }}
+QPushButton:focus, QToolButton:focus {{ outline: none; }}
 QPushButton#Primary {{ background: {ACCENT}; border: 1px solid {ACCENT}; color: white; font-weight: 600; }}
 QPushButton#Primary:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
 QPushButton#Primary:disabled {{ background: #CFC4FF; border-color: #CFC4FF; color: white; }}
-QPushButton#Danger {{ background: white; border: 1px solid #F0B7B2; color: {DANGER}; }}
-QPushButton#Danger:hover {{ background: {DANGER_SOFT}; }}
+QPushButton#Danger {{ background: {DANGER}; border: 1px solid {DANGER}; color: white; font-weight: 600; }}
+QPushButton#Danger:hover {{ background: #B42318; border-color: #B42318; color: white; }}
+QLabel#ReviewBadge {{ background: {DANGER}; color: white; border: 1px solid #FFFFFF; border-radius: 10px; font-size: 10px; font-weight: 700; }}
 QPushButton#Ghost {{ border: none; background: transparent; color: {ACCENT}; padding: 4px 6px; font-weight: 500; }}
 QPushButton#Ghost:hover {{ background: {ACCENT_SOFT}; }}
 QPushButton#Chip {{ border-radius: 16px; padding: 6px 14px; background: white; border: 1px solid {BORDER}; color: {TEXT}; }}
@@ -133,12 +124,10 @@ QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QTextEdit {{
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border: 1px solid {ACCENT}; }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView {{ border: 1px solid {BORDER}; background: white; selection-background-color: {ACCENT_SOFT}; selection-color: {TEXT}; outline: none; }}
-QCheckBox, QRadioButton {{ spacing: 8px; background: transparent; }}
-QCheckBox::indicator, QRadioButton::indicator {{ width: 16px; height: 16px; }}
-QCheckBox::indicator {{ border: 1px solid {BORDER_STRONG}; border-radius: 4px; background: white; }}
-QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url({check}); }}
+QRadioButton {{ spacing: 8px; background: transparent; }}
 QRadioButton::indicator {{ width: 14px; height: 14px; border: 1px solid {BORDER_STRONG}; border-radius: 8px; background: white; }}
 QRadioButton::indicator:checked {{ width: 6px; height: 6px; border: 5px solid {ACCENT}; border-radius: 8px; background: white; }}
+QCheckBox {{ spacing: 8px; background: transparent; }}
 QSlider::groove:horizontal {{ height: 4px; background: {BORDER}; border-radius: 2px; }}
 QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
 QSlider::handle:horizontal {{ width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; background: white; border: 2px solid {ACCENT}; }}
@@ -242,6 +231,7 @@ QToolButton#ToolTile:hover {{ border-color: {ACCENT_BORDER}; background: #FAF8FF
 QToolButton#ToolTile:checked {{ border: 1.5px solid #6C47FF; color: white; background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #7B5CFF, stop:1 #5E3DF2); }}
 QLabel#ToolHint {{ background: {ACCENT_SOFT}; border: 1px solid #E1D9FF; border-radius: 10px; padding: 9px 12px; color: #4A3F8F; }}
 QFrame#DrawingRow {{ background: #FBFAFF; border: 1px solid #E6E0FF; border-radius: 14px; }}
+QFrame#DrawingRow[selected="true"] {{ background: #F1EDFF; border: 2px solid #8A6CFF; }}
 QFrame#RangeCard {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #F4F0FF, stop:1 #FBFAFF); border: 1px solid #DDD5FA; border-radius: 11px; }}
 QLabel#RangeChip {{ background: #FFFFFF; color: #4A3F8F; border: 1px solid #D9D3F5; border-radius: 8px; padding: 5px 9px; font-size: 12px; font-weight: 700; }}
 QPushButton#MiniButton {{ padding: 4px 11px; border-radius: 9px; font-size: 12px; font-weight: 600; background: #FFFFFF; border: 1px solid #D9D3F5; color: #4A3F8F; }}
@@ -281,7 +271,7 @@ QPushButton#Primary:hover {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
 QPushButton#Primary:pressed {{ background: #5233E0; }}
 QPushButton#Primary:disabled {{ background: #D5CBFF; border-color: #D5CBFF; color: white; }}
 QPushButton#Ghost:hover {{ background: {ACCENT_SOFT}; border: none; }}
-QPushButton#Danger:hover {{ background: {DANGER_SOFT}; border-color: #F0B7B2; }}
+QPushButton#Danger:hover {{ background: #B42318; border-color: #B42318; color: white; }}
 
 /* controls */
 QPushButton#ClassChip {{ border-radius: 18px; }}
@@ -296,6 +286,8 @@ QSlider::groove:horizontal {{ height: 5px; background: #E6E3F3; border-radius: 2
 QSlider::sub-page:horizontal {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #8A6CFF, stop:1 #5E3DF2); border-radius: 2px; }}
 QSlider::handle:horizontal {{ width: 14px; height: 14px; margin: -6px 0; border-radius: 7px; background: white; border: 2px solid {ACCENT}; }}
 QSlider::handle:horizontal:hover {{ background: {ACCENT_SOFT}; }}
+QSlider#SoundVolumeSlider::groove:horizontal:hover {{ background: #D8D0FF; }}
+QSlider#SoundVolumeSlider::handle:horizontal:hover {{ width: 18px; height: 18px; margin: -7px 0; background: #F3EEFF; border: 3px solid #8A6CFF; }}
 QProgressBar {{ background: #E9E6F5; border-radius: 4px; }}
 QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #8A6CFF, stop:1 #4F8BFF); border-radius: 4px; }}
 QScrollBar::handle:vertical {{ background: #D9D6E8; border-radius: 4px; }}

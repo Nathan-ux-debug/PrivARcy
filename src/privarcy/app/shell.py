@@ -5,11 +5,20 @@ from __future__ import annotations
 import json
 import time
 
-from PyQt5.QtCore import QEvent, QEasingCurve, QSettings, QSize, Qt, QTimer, QUrl, QVariantAnimation
+from PyQt5.QtCore import QEasingCurve, QEvent, QSettings, QSize, Qt, QTimer, QUrl, QVariantAnimation
 from PyQt5.QtGui import QDesktopServices, QIcon, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QStackedWidget,
-    QVBoxLayout, QWidget,
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
 import privarcy
@@ -18,6 +27,7 @@ from privarcy import paths
 from . import fx, theme
 from .flyout import FlyoutMenu, HoverController
 from .icons import make_icon
+from .sound_feedback import saved_sound_volume
 from .splash import SplashScene
 from .widgets import button, label
 from .workers import BackendLoader
@@ -46,6 +56,14 @@ class MainWindow(QMainWindow):
             if not pm.isNull():
                 self.setWindowIcon(QIcon(pm))
         self.settings = settings or QSettings("PrivARcy", "Dashboard2")
+        self.sound_feedback = getattr(QApplication.instance(), "_sound_feedback", None)
+        if self.sound_feedback is not None:
+            self.sound_feedback.set_hover_volume(
+                saved_sound_volume(self.settings, "hover_sound_volume", "hover_sound_enabled", "hover_sounds", 12)
+            )
+            self.sound_feedback.set_click_volume(
+                saved_sound_volume(self.settings, "click_sound_volume", "click_sound_enabled", "click_sounds", 16)
+            )
         self.service = None
         self.pages: dict = {}
         self.nav_buttons: dict = {}
@@ -118,13 +136,17 @@ class MainWindow(QMainWindow):
     def _reveal(self, service) -> None:
         self.service = service
         self._restore_settings()
+        stored_face_mode = str(self.settings.value("default_face_mode", "auto"))
+        self.default_face_mode = stored_face_mode if stored_face_mode in ("auto", "selected") else "auto"
+        if self.default_face_mode != stored_face_mode:
+            self.settings.setValue("default_face_mode", self.default_face_mode)
+        from .pages.corrections import CorrectionsPage
         from .pages.dashboard import DashboardPage
-        from .pages.video import VideoPage
+        from .pages.history import HistoryPage
         from .pages.live import LivePage
         from .pages.review import ReviewPage
-        from .pages.corrections import CorrectionsPage
-        from .pages.history import HistoryPage
         from .pages.settings import SettingsPage
+        from .pages.video import VideoPage
 
         classes = {"Dashboard": DashboardPage, "Video Processing": VideoPage, "Live Camera": LivePage, "Review Queue": ReviewPage,
                    "Correction Log": CorrectionsPage, "History & Outputs": HistoryPage, "Settings": SettingsPage}
@@ -135,7 +157,6 @@ class MainWindow(QMainWindow):
         fx.stagger(self.pages["Dashboard"].body)
         self.top_stack.setCurrentIndex(2)
         fx.fade_in(self.app_widget, 520)
-        self.default_face_mode = str(self.settings.value("default_face_mode", "auto"))
         if self.settings.value("sidebar_collapsed", False) in (True, "true"):
             self.set_collapsed(True)
         self.navigate("Dashboard")
@@ -228,6 +249,12 @@ class MainWindow(QMainWindow):
         self.collapse_btn.setToolTip("Collapse or expand the sidebar")
         self.collapse_btn.clicked.connect(lambda: self.set_collapsed(not self.collapsed))
         self.collapsed = False
+        self.review_badge = QLabel("", self.nav_buttons["Review Queue"])
+        self.review_badge.setObjectName("ReviewBadge")
+        self.review_badge.setAlignment(Qt.AlignCenter)
+        self.review_badge.setFixedSize(20, 20)
+        self.review_badge.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.review_badge.hide()
         self._place_collapse()
         return w
 
@@ -331,6 +358,7 @@ class MainWindow(QMainWindow):
             btn.setToolTip(str(text) if collapsed else "")
             btn.setFixedWidth(50 if collapsed else SIDEBAR_WIDTH - 28)
             btn.setStyleSheet("text-align: center; padding-left: 0; padding-right: 0;" if collapsed else "")
+        self._position_review_badge()
         self.new_job_btn.setText("" if collapsed else "  New job")
         self.profile_btn.setText("" if collapsed else "  Local workspace")
         self.status_pill.setText("" if collapsed else self._pill_text)
@@ -401,6 +429,14 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._place_collapse()
+        self._position_review_badge()
+
+    def _position_review_badge(self) -> None:
+        badge = getattr(self, "review_badge", None)
+        button = self.nav_buttons.get("Review Queue")
+        if badge is not None and button is not None:
+            badge.move(button.width() - badge.width() - 3, 2)
+            badge.raise_()
 
     # ------------------------------------------------------------------ status pill
     _pill_text = "  Checking models…"
@@ -486,9 +522,10 @@ class MainWindow(QMainWindow):
         if self.service is None:
             return
         n = self.service.overview()["pending_review"]
-        label = "  Review Queue" + (f"     {n}" if n else "")
-        self.nav_buttons["Review Queue"].setText("" if self.collapsed else label)
-        self.nav_buttons["Review Queue"].setToolTip(f"Review Queue ({n} pending)" if n else "")
+        self.review_badge.setText(str(n) if n < 100 else "99+")
+        self.review_badge.setVisible(n > 0)
+        self.nav_buttons["Review Queue"].setToolTip(f"Review Queue ({n} pending)" if n else "Review Queue")
+        self._position_review_badge()
 
     def settings_changed(self) -> None:
         settings_page = self.pages.get("Settings")

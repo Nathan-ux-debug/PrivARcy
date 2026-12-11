@@ -16,8 +16,11 @@ from tests.support.fakes import FakeYolo, gradient_frame
 class FakeCap:
     def __init__(self, opened=True, fail_after=None, fps=0):
         self.opened, self.fail_after, self.n, self.released = opened, fail_after, 0, False
+        self.properties = {}
     def isOpened(self): return self.opened and not self.released
-    def set(self, *a): return True
+    def set(self, prop, value):
+        self.properties[prop] = value
+        return True
     def get(self, prop): return {3: 320, 4: 240, 5: 30}.get(int(prop), 0)
     def read(self):
         self.n += 1
@@ -64,6 +67,51 @@ def test_phone_source_can_save_a_redacted_recording(tmp_path):
     assert session.output_path == output_path
     session.stop()
     assert cap.released and output_path.is_file() and output_path.stat().st_size > 0
+
+
+def test_local_camera_requests_fixed_zoom_but_phone_streams_are_unchanged():
+    local_cap = FakeCap()
+    local = LiveSession(model(), cfg(), 0, 320, 240, 30, capture_factory=lambda _index: local_cap)
+    try:
+        assert local.fixed_zoom_applied is True
+        assert local_cap.properties[cv2.CAP_PROP_ZOOM] == 0
+    finally:
+        local.stop()
+
+    phone_cap = FakeCap()
+    phone = LiveSession(model(), cfg(), CameraSource(kind="phone"), 320, 240, 30,
+                        capture_factory=lambda _source: phone_cap)
+    try:
+        assert phone.fixed_zoom_applied is None
+        assert cv2.CAP_PROP_ZOOM not in phone_cap.properties
+    finally:
+        phone.stop()
+
+
+def test_recording_duration_tracks_live_session_when_processing_drops_frames(tmp_path):
+    class SlowModel(FakeYolo):
+        def predict(self, *args, **kwargs):
+            time.sleep(0.08)
+            return super().predict(*args, **kwargs)
+
+    output_path = tmp_path / "slow.mp4"
+    session = LiveSession(SlowModel([[("face", 0.95, (50, 50, 120, 120))]] * 5000),
+                          cfg(), 0, 320, 240, 30, output_path,
+                          capture_factory=lambda _index: FakeCap())
+    assert wait(lambda: session.stats["frames"] > 5)
+    started_at = time.perf_counter()
+    time.sleep(1.0)
+    elapsed = time.perf_counter() - started_at
+    session.stop()
+
+    capture = cv2.VideoCapture(str(output_path))
+    try:
+        frame_count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        fps = capture.get(cv2.CAP_PROP_FPS)
+    finally:
+        capture.release()
+    assert fps > 0
+    assert frame_count / fps >= elapsed * 0.9
 
 
 def test_stop_is_idempotent_and_repeated_cycles_release_resources(tmp_path):

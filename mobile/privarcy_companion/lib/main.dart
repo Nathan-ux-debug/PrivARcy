@@ -612,7 +612,9 @@ class _CompanionHomePageState extends State<CompanionHomePage>
     } catch (error) {
       if (mounted) {
         setState(
-          () => _status = 'Could not read saved device pairings: $error',
+          () => _status =
+              _secureStorageRecoveryMessage(error) ??
+              'Could not read saved device pairings: $error',
         );
       }
     }
@@ -651,17 +653,38 @@ class _CompanionHomePageState extends State<CompanionHomePage>
     if (!mounted || value == null) {
       return;
     }
+    final attemptId = ++_attemptId;
+    final PairingLink link;
     try {
-      final link = PairingLink.parse(value);
+      link = PairingLink.parse(value);
+    } on FormatException catch (error) {
+      if (mounted && attemptId == _attemptId) {
+        setState(() => _status = error.message);
+      }
+      return;
+    }
+
+    try {
       await _client?.stop();
       _client = null;
+      _cancelRetry = false;
       setState(() {
         _link = link;
         _selectedPcId = null;
-        _status = 'QR code scanned. Choose a camera and tap Start Camera.';
+        _connecting = true;
+        _status = 'QR code scanned. Connecting securely to your PC…';
       });
-    } on FormatException catch (error) {
-      setState(() => _status = error.message);
+      await _connectSelectedPc(attemptId);
+    } catch (error) {
+      await _client?.stop();
+      _client = null;
+      if (mounted && attemptId == _attemptId) {
+        setState(() => _status = _friendlyError(error));
+      }
+    } finally {
+      if (mounted && attemptId == _attemptId) {
+        setState(() => _connecting = false);
+      }
     }
   }
 
@@ -888,6 +911,9 @@ class _CompanionHomePageState extends State<CompanionHomePage>
   }
 
   String _friendlyError(Object error) {
+    final secureStorageMessage = _secureStorageRecoveryMessage(error);
+    if (secureStorageMessage != null) return secureStorageMessage;
+
     final message = error.toString();
     if (message.toLowerCase().contains('video frame') ||
         message.toLowerCase().contains('video connection')) {
@@ -912,6 +938,17 @@ class _CompanionHomePageState extends State<CompanionHomePage>
       return 'Could not reach PrivARcy. Check that both devices are on the same Wi-Fi and allow Private network access.';
     }
     return 'Could not start the phone camera: $message';
+  }
+
+  String? _secureStorageRecoveryMessage(Object error) {
+    final message = error.toString().toLowerCase();
+    if (message.contains('badpaddingexception') ||
+        message.contains('bad padding')) {
+      return 'Android cannot decrypt this phone’s saved PrivARcy pairing. '
+          'Clear PrivARcy Companion’s app storage in Android settings, then '
+          'reopen it and scan a fresh QR code to pair again. This removes saved pairings.';
+    }
+    return null;
   }
 
   Future<void> _stopCamera({String? status}) async {
@@ -1154,16 +1191,25 @@ class _CompanionHomePageState extends State<CompanionHomePage>
                           children: [
                             Expanded(
                               child: OutlinedButton.icon(
-                                onPressed: active || _starting
+                                onPressed:
+                                    active ||
+                                        _starting ||
+                                        _client?.connected == true
                                     ? null
                                     : _connectSavedPc,
                                 icon: Icon(
                                   _connecting
                                       ? Icons.cancel_outlined
+                                      : _client?.connected == true
+                                      ? Icons.check_circle_outline
                                       : Icons.link,
                                 ),
                                 label: Text(
-                                  _connecting ? 'Cancel' : 'Connect to PC',
+                                  _connecting
+                                      ? 'Cancel'
+                                      : _client?.connected == true
+                                      ? 'Connected'
+                                      : 'Connect to PC',
                                 ),
                               ),
                             ),
@@ -1187,7 +1233,7 @@ class _CompanionHomePageState extends State<CompanionHomePage>
                   Padding(
                     padding: const EdgeInsets.only(top: 8),
                     child: Text(
-                      'New PC pairing: ${_link!.pcId.substring(0, 6)}. Start Camera to securely save this PC.',
+                      'Pairing with PC ${_link!.pcId.substring(0, 6)}. Camera access is not requested until you tap Start Camera.',
                       style: const TextStyle(color: Brand.muted, fontSize: 12),
                     ),
                   ),
@@ -1251,7 +1297,7 @@ class _CompanionHomePageState extends State<CompanionHomePage>
                   children: [
                     Expanded(
                       child: OutlinedButton.icon(
-                        onPressed: active ? null : _scanQrCode,
+                        onPressed: active || _connecting ? null : _scanQrCode,
                         icon: const Icon(Icons.qr_code_scanner),
                         label: const Text('Scan QR Code'),
                       ),

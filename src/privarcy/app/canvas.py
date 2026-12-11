@@ -22,6 +22,9 @@ STATE_COLORS = {"blurred": theme.ACCENT, "visible": theme.OK, "review": theme.WA
 class FrameCanvas(QWidget):
     clicked = pyqtSignal(float, float)                 # image px
     rect_drawn = pyqtSignal(float, float, float, float)  # image px: x1, y1, x2, y2
+    mark_move_started = pyqtSignal()
+    mark_selected = pyqtSignal(object)
+    mark_moved = pyqtSignal(object, float, float)       # region, image-pixel delta
     hovered = pyqtSignal(object)                       # overlay under the mouse or None
     stroke_drawn = pyqtSignal(object)                  # freehand path in image px: [(x, y), ...] (modes: paint, lasso)
 
@@ -33,6 +36,7 @@ class FrameCanvas(QWidget):
         self.placeholder = placeholder
         self._pixmap: Optional[QPixmap] = None
         self._size = (0, 0)
+        self._cover = False
         self.overlays: List = []
         self.mode = "select"                           # select | draw | paint | lasso
         self._stroke: List[tuple] = []                 # widget px, while a freehand stroke is being drawn
@@ -41,6 +45,7 @@ class FrameCanvas(QWidget):
         self.marks: List[dict] = []                    # saved drawings: {'box', 'label', 'tool'}
         self._hover = None
         self._drag: Optional[tuple] = None
+        self._mark_drag: Optional[dict] = None
         self.show_labels = True
         self.busy_text = ""
 
@@ -54,6 +59,10 @@ class FrameCanvas(QWidget):
         self.overlays = list(overlays)
         self.update()
 
+    def set_cover(self, cover: bool) -> None:
+        self._cover = cover
+        self.update()
+
     def set_overlays(self, overlays) -> None:
         self.overlays = list(overlays)
         self.update()
@@ -61,6 +70,7 @@ class FrameCanvas(QWidget):
     def set_mode(self, mode: str) -> None:
         self.mode = mode
         self._stroke = []
+        self._mark_drag = None
         self.setCursor({"draw": Qt.CrossCursor, "lasso": Qt.CrossCursor, "paint": Qt.BlankCursor}.get(mode, Qt.ArrowCursor))
         self.update()
 
@@ -82,7 +92,7 @@ class FrameCanvas(QWidget):
         if not self._pixmap:
             return QRectF(self.rect())
         w, h = self._size
-        scale = min(self.width() / w, self.height() / h)
+        scale = max(self.width() / w, self.height() / h) if self._cover else min(self.width() / w, self.height() / h)
         iw, ih = w * scale, h * scale
         return QRectF((self.width() - iw) / 2, (self.height() - ih) / 2, iw, ih)
 
@@ -102,6 +112,10 @@ class FrameCanvas(QWidget):
     def overlay_at(self, x: float, y: float):
         hits = [o for o in self.overlays if o.box[0] <= x <= o.box[2] and o.box[1] <= y <= o.box[3]]
         return min(hits, key=lambda o: (o.box[2] - o.box[0]) * (o.box[3] - o.box[1]), default=None)
+
+    def mark_at(self, x: float, y: float):
+        return next((mark for mark in reversed(self.marks)
+                     if mark["box"][0] <= x <= mark["box"][2] and mark["box"][1] <= y <= mark["box"][3]), None)
 
     # ------------------------------------------------------------------ painting
     def paintEvent(self, _event) -> None:
@@ -152,7 +166,14 @@ class FrameCanvas(QWidget):
         accent = QColor(theme.ACCENT)
         for m in self.marks:
             wr = self.to_widget(m["box"])
-            pen = QPen(accent, 1.5, Qt.DashLine)
+            if self._mark_drag is not None and self._mark_drag["mark"] is m:
+                origin = self._mark_drag["origin"]
+                current = self._mark_drag["current"]
+                wr.translate(
+                    (current[0] - origin[0]) * self.image_rect().width() / self._size[0],
+                    (current[1] - origin[1]) * self.image_rect().height() / self._size[1],
+                )
+            pen = QPen(accent, 3 if m.get("selected") else 1.5, Qt.DashLine)
             p.setPen(pen)
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(wr, 6, 6)
@@ -203,7 +224,25 @@ class FrameCanvas(QWidget):
 
     # ------------------------------------------------------------------ mouse
     def mousePressEvent(self, e) -> None:
-        if not self._pixmap or e.button() != Qt.LeftButton or not self.image_rect().contains(e.pos()):
+        if not self._pixmap or not self.image_rect().contains(e.pos()):
+            return
+        if e.button() == Qt.RightButton:
+            mark = self.mark_at(*self.to_image(e.pos()))
+            if mark is not None:
+                region = mark["region"]
+                self.mark_move_started.emit()
+                self.mark_selected.emit(region)
+                mark = next((candidate for candidate in self.marks if candidate["region"] is region), mark)
+                point = self.to_image(e.pos())
+                self._mark_drag = {"mark": mark, "origin": point, "current": point}
+                self.setCursor(Qt.ClosedHandCursor)
+                self.update()
+            return
+        if e.button() != Qt.LeftButton:
+            return
+        mark = self.mark_at(*self.to_image(e.pos()))
+        if mark is not None:
+            self.mark_selected.emit(mark["region"])
             return
         if self.mode == "draw":
             self._drag = ((e.x(), e.y()), (e.x(), e.y()))
@@ -215,6 +254,13 @@ class FrameCanvas(QWidget):
             self.clicked.emit(*self.to_image(e.pos()))
 
     def mouseMoveEvent(self, e) -> None:
+        if self._mark_drag is not None:
+            r = self.image_rect()
+            pos = QPointF(min(max(float(e.x()), r.left()), r.right()),
+                          min(max(float(e.y()), r.top()), r.bottom()))
+            self._mark_drag["current"] = self.to_image(pos)
+            self.update()
+            return
         if self.mode in ("paint", "lasso"):
             self._cursor_pos = QPointF(e.pos())
             if self._stroke:
@@ -238,6 +284,16 @@ class FrameCanvas(QWidget):
                 self.update()
 
     def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.RightButton and self._mark_drag is not None:
+            drag, self._mark_drag = self._mark_drag, None
+            dx = drag["current"][0] - drag["origin"][0]
+            dy = drag["current"][1] - drag["origin"][1]
+            if dx or dy:
+                self.mark_moved.emit(drag["mark"]["region"], dx, dy)
+            self.setCursor({"draw": Qt.CrossCursor, "lasso": Qt.CrossCursor,
+                            "paint": Qt.BlankCursor}.get(self.mode, Qt.ArrowCursor))
+            self.update()
+            return
         if self.mode in ("paint", "lasso") and self._stroke:
             pts, self._stroke = self._stroke, []
             self.update()

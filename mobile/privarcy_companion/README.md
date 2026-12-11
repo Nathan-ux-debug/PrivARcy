@@ -20,6 +20,16 @@ flutter pub get
 flutter run
 ```
 
+### Development updates without reinstalling
+
+For regular Dart/UI changes, install and launch the app once in **debug** mode with the phone connected over USB and
+Android USB debugging enabled. Keep `flutter run` active; press `r` in its terminal after a code change to hot reload,
+or press `R` for a hot restart. In VS Code, select the connected phone and start debugging with **F5**; saving Dart files
+will hot reload the running app. Check `flutter devices` if the phone is not listed.
+
+Hot reload keeps the app installed and usually preserves its current state. Changes to Android native files, plugins, or
+build settings need a full restart or rebuild, and a release APK still needs to be installed to test the release build.
+
 Build Android APK:
 
 ```powershell
@@ -40,7 +50,7 @@ distribution.
 ## Pair and use
 
 1. Start PrivARcy on the PC and open **Live Camera → Phone → Connect Phone with QR**.
-2. In PrivARcy Companion, tap **Scan QR Code** and scan the PC's code.
+2. In PrivARcy Companion, tap **Scan QR Code** and scan the PC's code. The app then verifies the PC and saves the pairing; wait for the secure connection confirmation.
 3. Choose front or rear camera and tap **Start Camera**. Grant camera access when prompted.
 4. The desktop preview receives frames through the existing detection/redaction pipeline. The phone displays only its own
    camera preview, not the PC's redacted output.

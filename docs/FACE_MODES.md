@@ -4,9 +4,9 @@
 |---|---|---|
 | **Auto** (recommended) | Everyone is blurred except people you keep visible. | Blurred automatically. |
 | **Selected only** | Only people you select are blurred. Everyone else is left alone by this rule. | Left alone until you select them. |
-| **Every face** | Every detected face is blurred. Choices are ignored. | Blurred automatically. |
 
-The modes are mutually exclusive. Other classes (ID cards, screens, plates, ...) follow their own chips in every mode.
+The app exposes these two modes. Settings saved by older versions as `Every face` are migrated to Auto when the app starts. The legacy `FaceMode.EVERY` engine value remains available to existing API callers but is no longer offered in the interface.
+Other classes (ID cards, screens, plates, ...) follow their own chips in every mode.
 
 ## How people are told apart
 

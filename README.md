@@ -7,14 +7,15 @@ license plates and (optionally) sensitive text, and blurs them. Everything runs 
 
 | Area | What it does |
 |---|---|
-| **Offline** (Video Processing) | Open a video, preview the redaction instantly, pick who to blur, process to a new file. |
+| **Offline** (Video Processing) | Opening a video starts face scanning automatically while the preview plays; pause playback without interrupting the scan. |
 | **Offline images** | `BackendService.process_image_file(input_path, output_path)` uses the same YOLO, OCR, and redaction pipeline for still images. |
 | **Auto Blur** | Chips for the detector's classes (Face, ID card, Payment card, Screen, License plate, Sensitive text/OCR). Toggle a chip and the preview updates immediately. |
-| **Face choices** | Three modes: **Auto** (blur everyone, keep chosen people visible), **Selected only**, **Every face**. People are tracked, so a choice holds for the whole video. See [docs/FACE_MODES.md](docs/FACE_MODES.md). |
-| **Manual Blur** | Draw rectangles/ellipses over anything, with a time range. |
+| **Face choices** | **Auto** (blur everyone unless you keep a person visible) or **Selected only**. People are tracked, so a choice holds for the whole video. See [docs/FACE_MODES.md](docs/FACE_MODES.md). |
+| **Manual Blur** | Draw rectangles, ellipses, brush strokes or lasso regions; hold the right mouse button and drag to move a region. The numbered drawings list scrolls, and clicking a region selects its entry. |
+| **Interface feedback** | Turn button-hover and click sounds on or off independently in Settings. |
 | **Magic Blur** | Click a detected object to blur its shape; it is followed through the video. |
 | **Live Camera** | Built-in/USB cameras, QR-paired Android/iPhone phone cameras, phone camera apps and network cameras (RTSP / HTTP). Redacted live video is saved when you stop the session. See [docs/CAMERAS.md](docs/CAMERAS.md). |
-| **Review Queue / Correction Log** | Uncertain detections (50-80 %) wait for you; every decision is logged and can propose a safer rule. |
+| **Review Queue / Correction Log** | Uncertain detections (50-80 %) wait for you; every decision is recorded in a centralized history. |
 
 ## Install and run
 

@@ -12,7 +12,6 @@ from typing import Dict, Optional
 from PyQt5.QtCore import Qt, QTimer, QUrl
 from PyQt5.QtGui import QDesktopServices, QKeySequence
 from PyQt5.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -36,12 +35,15 @@ from privarcy.pipeline.preview import Overlay
 
 from .. import fx
 from ..canvas import FrameCanvas
-from ..icons import make_icon, make_pixmap
-from ..widgets import Banner, Card, FaceTile, Page, Pill, Segmented, StatTile, bgr_to_pixmap, button, clear_layout, label
+from ..icons import make_pixmap
+from ..widgets import (
+    MAX_CONTENT_WIDTH, Banner, Card, FaceTile, Page, Pill, Segmented, StatTile, ToggleSwitch, bgr_to_pixmap, button,
+    clear_layout, label,
+)
 from ..workers import FuncWorker
 
 RESOLUTIONS = [("640 × 480", 640, 480), ("1280 × 720", 1280, 720), ("1920 × 1080", 1920, 1080)]
-FACE_MODES = [("auto", "Auto"), ("selected", "Selected only"), ("every", "Every face")]
+FACE_MODES = [("auto", "Auto"), ("selected", "Selected only")]
 
 class LivePage(Page):
     def __init__(self, app) -> None:
@@ -80,6 +82,7 @@ class LivePage(Page):
         self.body.addLayout(cols)
         self._full = False
         self._fullscreen = False
+        self._body_spacing = self.body.spacing()
         self.mode.changed.connect(lambda k: self.focus_mode.set_current(k, emit=False))
         self.focus_mode.changed.connect(lambda k: self.mode.set_current(k))
         self.focus_mode.set_current(self.mode.current() or 'auto', emit=False)
@@ -110,11 +113,10 @@ class LivePage(Page):
         row.addWidget(self.status_pill)
         self.status_text = label("Pick a source and press Start.", "Muted", wrap=True)
         row.addWidget(self.status_text, 1)
-        self.full_btn = button("Full view", "", "expand", callback=lambda: self.set_full_view(not self._full))
         self.fullscreen_btn = button("Fullscreen", "", "expand", callback=lambda: self.set_full_view(True, fullscreen=True))
-        row.addWidget(self.full_btn)
         row.addWidget(self.fullscreen_btn)
         card.add(row)
+        self.preview_card = card
         self.focus_bar = QFrame()
         self.focus_bar.setObjectName("FocusBar")
         fb = QHBoxLayout(self.focus_bar)
@@ -196,6 +198,9 @@ class LivePage(Page):
         )
         devices.add(self.revoke_device_btn)
         right.addWidget(devices)
+        self.trusted_phones_card = devices
+        self.trusted_phones_card.setVisible(self.kind.current() == "phone")
+        self.kind.changed.connect(lambda k: self.trusted_phones_card.setVisible(k == "phone"))
 
         faces = Card("Faces")
         self.mode = Segmented(FACE_MODES, getattr(self.app, "default_face_mode", "auto") if getattr(self.app, "default_face_mode", "auto") in dict(FACE_MODES) else "auto")
@@ -212,7 +217,7 @@ class LivePage(Page):
         right.addWidget(faces)
 
         opts = Card("Safeguards")
-        self.ocr_box = QCheckBox("Read text (OCR): slow")
+        self.ocr_box = ToggleSwitch("Read text (OCR): slow")
         self.ocr_box.setChecked(self.app.service.config.live_ocr_enabled)
         self.ocr_box.toggled.connect(lambda v: self.app.service.update_settings(live_ocr_enabled=v))
         opts.add(self.ocr_box)
@@ -447,6 +452,11 @@ class LivePage(Page):
             return
         self.app.set_busy(True)
         self._set_status("Live", "ok", f"{session.source.display} · redacted frames only")
+        if session.fixed_zoom_applied is False:
+            self.banner.show_message(
+                "This camera could not disable automatic zoom. Turn off auto-framing in the camera or Windows settings.",
+                "warn",
+            )
         if self.pairing_dialog is not None and session.source.kind == "phone":
             self.pairing_dialog.update_status("streaming")
         self._tile_sig = None
@@ -586,7 +596,7 @@ class LivePage(Page):
         if self.session is None:
             return
         overlay = self.canvas.overlay_at(x, y)
-        if overlay is not None and overlay.face_id and FaceMode.parse(self.mode.current()) != FaceMode.EVERY:
+        if overlay is not None and overlay.face_id:
             self.session.toggle_face(overlay.face_id)
 
     def _tile_clicked(self, face_id: str) -> None:
@@ -622,9 +632,7 @@ class LivePage(Page):
         mode = policy.mode
         for fid, tile in self._tiles.items():
             blur, _ = policy.decide(fid)
-            if mode == FaceMode.EVERY:
-                tile.set_state("blurred", "Will be blurred", False)
-            elif mode == FaceMode.AUTO:
+            if mode == FaceMode.AUTO:
                 tile.set_state("blurred" if blur else "visible", "Will be blurred" if blur else "Kept visible")
             else:
                 tile.set_state("blurred" if blur else "", "Will be blurred" if blur else "Stays visible")
@@ -891,6 +899,19 @@ class LivePage(Page):
         if on == self._full and (not on or fullscreen == self._fullscreen):
             return
         self._full, self._fullscreen = on, bool(on and fullscreen)
+        if self._fullscreen:
+            self.scroll.column.setMaximumWidth(16777215)
+            self.scroll.outer_layout.setContentsMargins(0, 0, 0, 0)
+            self.body.setSpacing(0)
+            self.preview_card.layout.setContentsMargins(0, 0, 0, 0)
+            self.preview_card.setObjectName("LiveFullscreenCard")
+        else:
+            self.scroll.column.setMaximumWidth(MAX_CONTENT_WIDTH)
+            self.scroll.outer_layout.setContentsMargins(32, 28, 32, 32)
+            self.body.setSpacing(self._body_spacing)
+            self.preview_card.layout.setContentsMargins(18, 16, 18, 18)
+            self.preview_card.setObjectName("Card")
+        self.canvas.set_cover(self._fullscreen)
         self.right_host.setVisible(not on)
         for w in (*self.stats.values(), self.verify):
             w.setVisible(not on)
@@ -900,7 +921,6 @@ class LivePage(Page):
             w.setVisible(not (on and self._fullscreen))
         self.focus_bar.setVisible(on)
         self.fullscreen_btn.setVisible(not on)
-        self.full_btn.setIcon(make_icon("shrink" if on else "expand", "#3D3A5C", 16))
         self._label_buttons()
         self._esc.setEnabled(on)
         self.app.set_focus_window(self._fullscreen)
@@ -911,9 +931,7 @@ class LivePage(Page):
     def _label_buttons(self) -> None:
         """Icon-only on narrow windows (so nothing overflows), labelled when there is room."""
         wide = self.width() >= 1500
-        self.full_btn.setText("Exit full view" if self._full else ("Full view" if wide else ""))
         self.fullscreen_btn.setText("Fullscreen" if wide else "")
-        self.full_btn.setToolTip("Exit full view" if self._full else "Full view: hide the side panel and enlarge the picture")
         self.fullscreen_btn.setToolTip("Fullscreen: fill the whole screen (Esc to exit)")
 
     def resizeEvent(self, event) -> None:

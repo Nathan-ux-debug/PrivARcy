@@ -76,7 +76,9 @@ class JobRunner:
 
     def run(self, video_path: str | Path, config=None, on_frame: Optional[Callable] = None,
             on_detections: Optional[Callable] = None, on_flagged: Optional[Callable] = None,
-            on_redactions: Optional[Callable] = None, plan=None, face_policy=None) -> JobResult:
+            on_redactions: Optional[Callable] = None, plan=None, face_policy=None,
+            cancel_requested: Optional[Callable[[], bool]] = None,
+            on_processed_frame: Optional[Callable] = None) -> JobResult:
         self._cancel = False
         video_path = Path(video_path)
         probe = probe_video(video_path)
@@ -109,7 +111,8 @@ class JobRunner:
                 start_frame=start_frame, prefix_output=prefix_output,
                 frame_callback=on_frame, detection_callback=on_detections,
                 flagged_callback=on_flagged, redaction_callback=on_redactions,
-                cancel_requested=lambda: self._cancel, review_dir=review_dir,
+                processed_frame_callback=on_processed_frame,
+                cancel_requested=lambda: self._cancel or bool(cancel_requested and cancel_requested()), review_dir=review_dir,
                 config=config, plan=plan, face_policy=face_policy,
             )
         except Exception as exc:

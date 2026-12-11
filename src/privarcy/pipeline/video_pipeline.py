@@ -116,6 +116,7 @@ class VideoPipeline:
         config: PipelineConfig | None = None,
         plan=None,
         face_policy=None,
+        processed_frame_callback=None,
     ):
         """Process a video from beginning to end; returns a statistics dict."""
         self.reset_cancel()
@@ -190,6 +191,8 @@ class VideoPipeline:
 
                 output = engine.process(frame, frame_number, fps)
                 writer.write(output.frame)
+                if processed_frame_callback:
+                    processed_frame_callback(output.frame, frame_number, total_frames)
 
                 elapsed = time.time() - start_time
                 done = frame_number - start_frame

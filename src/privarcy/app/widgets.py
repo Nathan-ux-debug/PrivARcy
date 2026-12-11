@@ -4,16 +4,79 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PyQt5.QtCore import QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QPixmap
+from PyQt5.QtCore import QRectF, QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QFontMetrics, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
-    QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QButtonGroup,
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
 )
 
 from . import fx, theme
 from .icons import make_icon, make_pixmap
 
 MAX_CONTENT_WIDTH = 1560
+
+
+class ToggleSwitch(QCheckBox):
+    TRACK_WIDTH = 52
+    TRACK_HEIGHT = 30
+    KNOB_SIZE = 24
+
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def sizeHint(self) -> QSize:
+        text_width = QFontMetrics(self.font()).horizontalAdvance(self.text()) if self.text() else 0
+        width = self.TRACK_WIDTH + (10 + text_width if text_width else 0)
+        return QSize(width, self.TRACK_HEIGHT)
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
+
+    def hitButton(self, pos) -> bool:
+        return self.rect().contains(pos)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        y = (self.height() - self.TRACK_HEIGHT) / 2
+        track = QRectF(0, y, self.TRACK_WIDTH, self.TRACK_HEIGHT)
+        if not self.isEnabled():
+            track_color = QColor("#A6DDF8" if self.isChecked() else "#E1E1E1")
+        elif self.isChecked():
+            track_color = QColor("#079FEF" if not self.underMouse() else "#078DDA")
+        else:
+            track_color = QColor("#D2D2D2" if not self.underMouse() else "#BEBEBE")
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(track_color)
+        painter.drawRoundedRect(track, self.TRACK_HEIGHT / 2, self.TRACK_HEIGHT / 2)
+
+        margin = (self.TRACK_HEIGHT - self.KNOB_SIZE) / 2
+        knob_x = self.TRACK_WIDTH - self.KNOB_SIZE - margin if self.isChecked() else margin
+        knob = QRectF(knob_x, y + margin, self.KNOB_SIZE, self.KNOB_SIZE)
+        painter.setPen(QPen(QColor(0, 0, 0, 18), 1))
+        painter.setBrush(QColor("white"))
+        painter.drawEllipse(knob)
+
+        if self.hasFocus():
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#007FC4"), 1))
+            painter.drawRoundedRect(track.adjusted(-2, -2, 2, 2), 17, 17)
+
+        if self.text():
+            painter.setPen(QColor("#252638" if self.isEnabled() else "#8C8D98"))
+            text_rect = QRectF(self.TRACK_WIDTH + 10, 0, self.width() - self.TRACK_WIDTH - 10, self.height())
+            painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, self.text())
 
 
 def label(text: str = "", name: str = "", wrap: bool = False) -> QLabel:
@@ -223,6 +286,7 @@ class PageScroll(QScrollArea):
         outer = QWidget()
         outer.setObjectName("PageRoot")          # transparent so the page gradient shows through
         row = QHBoxLayout(outer)
+        self.outer_layout = row
         row.setContentsMargins(32, 28, 32, 32)
         row.addStretch(1)
         self.column = QWidget()

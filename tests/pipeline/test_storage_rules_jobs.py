@@ -47,6 +47,23 @@ def test_recorded_video_n_frames_in_n_frames_out_and_manifest(tmp_path):
     assert f[60:110, 60:110].mean() < 20          # solid-masked (mp4 compression -> not exactly 0)
 
 
+def test_processed_frame_callback_receives_redacted_output_frames(tmp_path):
+    src = make_video(tmp_path / "input.mp4", 3)
+    cfg = PipelineConfig(redaction_method="Solid Mask", ocr_enabled=False)
+    model = FakeYolo([[("credit_card", 0.9, (50, 50, 120, 120))]] * 3)
+    processed = []
+
+    result = JobRunner(VideoPipeline(model=model, config=cfg), StorageManager(tmp_path / "Backend")).run(
+        src, config=cfg,
+        on_processed_frame=lambda frame, number, total: processed.append((number, total, frame.copy())),
+    )
+
+    assert [number for number, _, _ in processed] == [1, 2, 3]
+    assert all(total == 3 for _, total, _ in processed)
+    assert all(frame[60:110, 60:110].mean() < 20 for _, _, frame in processed)
+    assert frames_in(result.output_path) == 3
+
+
 def test_failed_job_marked_failed_and_partial_output_removed(tmp_path):
     src = make_video(tmp_path / "in.mp4", 5)
     class Boom(FakeYolo):
@@ -67,10 +84,25 @@ def test_cancel_then_resume_produces_full_length_output(tmp_path):
     pipe = VideoPipeline(model=FakeYolo([]), config=cfg)
     runner = JobRunner(pipe, st)
     res = runner.run(src, config=cfg, on_frame=lambda c, t: runner.cancel() if c == 10 else None)
-    assert res.cancelled and 10 <= res.frames < 30
+    assert res.cancelled and res.frames == 10 and frames_in(res.output_path) == 10
     runner2 = JobRunner(VideoPipeline(model=FakeYolo([]), config=cfg), st)
-    res2 = runner2.run(src, config=cfg)
-    assert not res2.cancelled and res2.resumed_from == res.frames and frames_in(res2.output_path) == 30
+    res2 = runner2.run(src, config=cfg, on_frame=lambda c, t: runner2.cancel() if c == 20 else None)
+    assert res2.cancelled and res2.resumed_from == res.frames and res2.frames == 20 and frames_in(res2.output_path) == 20
+    runner3 = JobRunner(VideoPipeline(model=FakeYolo([]), config=cfg), st)
+    res3 = runner3.run(src, config=cfg)
+    assert not res3.cancelled and res3.resumed_from == res2.frames and frames_in(res3.output_path) == 30
+
+
+def test_cancel_requested_during_startup_stops_before_processing_frames(tmp_path):
+    src = make_video(tmp_path / "in.mp4", 5)
+    from privarcy.services.backend import BackendService
+
+    service = BackendService(tmp_path / "Backend", model=FakeYolo([]))
+    service.update_settings(ocr_enabled=False)
+    res = service.run_job(str(src), cancel_requested=lambda: True)
+
+    assert res.cancelled and res.frames == 0
+    assert not Path(res.output_path).exists()
 
 
 def test_probe_rejects_non_video(tmp_path):

@@ -100,6 +100,16 @@ class FacePolicy:
         with self._lock:
             return {"mode": self.mode.value, "keep_visible": sorted(self.keep_visible), "selected": sorted(self.selected)}
 
+    def copy_for_preview(self) -> "FacePolicy":
+        state = self.snapshot()
+        return FacePolicy(
+            self.book.copy(),
+            mode=state["mode"],
+            keep_visible=state["keep_visible"],
+            selected=state["selected"],
+            allow_new=self.allow_new,
+        )
+
     # ------------------------------------------------------------------ identity resolution
     def identify(self, frame: np.ndarray, box, frame_number: int = 0) -> Optional[str]:
         """Resolve a face to an identity id (or None when it cannot be identified)."""

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLineEdit, QSlider, QSpinBox, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QComboBox, QFileDialog, QHBoxLayout, QLineEdit, QSlider, QSpinBox, QVBoxLayout, QWidget
 
 from .. import theme
-from ..widgets import Banner, Card, Page, Pill, StatusDot, button, clear_layout, human_bytes, label
+from ..sound_feedback import saved_sound_volume
+from ..widgets import Banner, Card, Page, Pill, StatusDot, ToggleSwitch, button, clear_layout, human_bytes, label
 
 
 def row(title: str, widget, hint: str = "") -> QWidget:
@@ -25,9 +26,8 @@ def row(title: str, widget, hint: str = "") -> QWidget:
 
 class SettingsPage(Page):
     def __init__(self, app) -> None:
-        super().__init__("Settings", "Processing and privacy preferences. Changes apply to the next job or live session.")
+        super().__init__("Settings", "Interface, processing and privacy preferences.")
         self.app = app
-        cfg = app.service.config
         self.banner = Banner()
         self.body.addWidget(self.banner)
 
@@ -35,7 +35,7 @@ class SettingsPage(Page):
         pol = Card("Confidence policy")
         pol.add(label("HIGH ≥ 0.80 → redacted automatically   ·   MEDIUM 0.50–0.80 → human review   ·   LOW < 0.50 → not redacted on its own "
                       "(counted and reported as an uncertainty warning).", "Muted", wrap=True))
-        pol.add(label("These thresholds are fixed project policy. Per-class changes only come from validated, approved rules (Correction Log).", "Faint", wrap=True))
+        pol.add(label("These thresholds are fixed project policy. Review decisions are logged for history and do not change thresholds or model weights.", "Faint", wrap=True))
         self.body.addWidget(pol)
 
         # ---- redaction & privacy
@@ -46,13 +46,12 @@ class SettingsPage(Page):
         self.face_mode = QComboBox()
         self.face_mode.addItem("Auto blur: everyone, you keep chosen faces visible", "auto")
         self.face_mode.addItem("Blur selected faces only", "selected")
-        self.face_mode.addItem("Blur every face, no exceptions", "every")
         priv.add(row("Default face mode", self.face_mode, "Used when you open a video or the live camera. You can change it on each screen."))
         self.screen_policy = QComboBox()
         self.screen_policy.addItem("Redact the whole screen (conservative)", "redact_all")
         self.screen_policy.addItem("Redact only sensitive text on screens (needs OCR)", "ocr_only")
         priv.add(row("Screens", self.screen_policy, "Text-only mode falls back to redacting the whole screen if OCR is unavailable."))
-        self.hold = QCheckBox()
+        self.hold = ToggleSwitch()
         priv.add(row("Keep redacting briefly if a detection is missed", self.hold, "A redacted object stays covered for up to 5 missed frames (track lifetime) so one missed detection does not expose it."))
         self.smooth = QSlider(Qt.Horizontal)
         self.smooth.setRange(1, 15)
@@ -67,17 +66,27 @@ class SettingsPage(Page):
         priv.add(row("Temporal smoothing (EMA window)", sw, "Steadies boxes between frames. Tracks match at IoU ≥ 0.50."))
         self.body.addWidget(priv)
 
+        # ---- interface feedback
+        feedback = Card("Interface feedback")
+        self.hover_sounds = ToggleSwitch()
+        self.click_sounds = ToggleSwitch()
+        self.hover_sounds.toggled.connect(self._hover_sounds_changed)
+        self.click_sounds.toggled.connect(self._click_sounds_changed)
+        feedback.add(row("Button hover sounds", self.hover_sounds, "Turn hover sounds on or off."))
+        feedback.add(row("Button click sounds", self.click_sounds, "Turn click sounds on or off."))
+        self.body.addWidget(feedback)
+
         # ---- detection classes
         cls = Card("Detection classes")
         self.class_boxes = {}
         for key, text in (("face", "Faces"), ("id_card", "ID cards"), ("credit_card", "Payment cards"), ("screen", "Screens"),
                           ("license_plate", "License plates")):
-            cb = QCheckBox()
+            cb = ToggleSwitch()
             self.class_boxes[key] = cb
             cls.add(row(text, cb))
         cls.add(label("Sensitive text is controlled by the OCR switch below. A class that is off is neither detected nor redacted.", "Faint", wrap=True))
         self.body.addWidget(cls)
-        self.sections = {"classes": cls, "redaction": priv, "thresholds": pol}
+        self.sections = {"classes": cls, "redaction": priv, "thresholds": pol, "interface": feedback}
 
         # ---- detection models
         models = Card("Detection models")
@@ -92,7 +101,7 @@ class SettingsPage(Page):
 
         # ---- text / OCR
         ocr = Card("Sensitive text (OCR)")
-        self.ocr_enabled = QCheckBox()
+        self.ocr_enabled = ToggleSwitch()
         ocr.add(row("Enable printed and handwritten text OCR", self.ocr_enabled))
         self.printed_status = label("", "Muted", wrap=True)
         ocr.add(self.printed_status)
@@ -109,7 +118,7 @@ class SettingsPage(Page):
         self.interval = QSpinBox()
         self.interval.setRange(1, 10)
         live.add(row("Run detection every N frames", self.interval, "Higher = faster but boxes are held between detections. 1 = every frame."))
-        self.live_ocr = QCheckBox()
+        self.live_ocr = ToggleSwitch()
         live.add(row("Read sensitive text in live video", self.live_ocr, "OCR runs off the UI thread and may reduce preview FPS on CPU."))
         self.body.addWidget(live)
         self.sections["camera"] = live
@@ -163,6 +172,20 @@ class SettingsPage(Page):
         c = self.app.service.config
         self.offline_model.setText(self.app.service.model_paths["offline"])
         self.realtime_model.setText(self.app.service.model_paths["realtime"])
+        hover_volume = saved_sound_volume(
+            self.app.settings, "hover_sound_volume", "hover_sound_enabled", "hover_sounds", 12
+        )
+        self.hover_sounds.blockSignals(True)
+        self.hover_sounds.setChecked(hover_volume > 0)
+        self.hover_sounds.blockSignals(False)
+        self._apply_hover_volume(hover_volume)
+        click_volume = saved_sound_volume(
+            self.app.settings, "click_sound_volume", "click_sound_enabled", "click_sounds", 16
+        )
+        self.click_sounds.blockSignals(True)
+        self.click_sounds.setChecked(click_volume > 0)
+        self.click_sounds.blockSignals(False)
+        self._apply_click_volume(click_volume)
         self.method.setCurrentText(c.redaction_method)
         self.face_mode.setCurrentIndex(max(0, self.face_mode.findData(getattr(self.app, "default_face_mode", "auto"))))
         for key, cb in self.class_boxes.items():
@@ -174,6 +197,30 @@ class SettingsPage(Page):
         self.ocr_enabled.setChecked(c.ocr_enabled)
         self.interval.setValue(c.detection_interval)
         self.live_ocr.setChecked(c.live_ocr_enabled)
+
+    def _hover_sounds_changed(self, enabled: bool) -> None:
+        self.app.settings.setValue("hover_sound_enabled", enabled)
+        volume = saved_sound_volume(
+            self.app.settings, "hover_sound_volume", "hover_sound_enabled", "hover_sounds", 12
+        )
+        self._apply_hover_volume(volume)
+
+    def _apply_hover_volume(self, volume: int) -> None:
+        feedback = getattr(self.app, "sound_feedback", None)
+        if feedback is not None:
+            feedback.set_hover_volume(volume)
+
+    def _click_sounds_changed(self, enabled: bool) -> None:
+        self.app.settings.setValue("click_sound_enabled", enabled)
+        volume = saved_sound_volume(
+            self.app.settings, "click_sound_volume", "click_sound_enabled", "click_sounds", 16
+        )
+        self._apply_click_volume(volume)
+
+    def _apply_click_volume(self, volume: int) -> None:
+        feedback = getattr(self.app, "sound_feedback", None)
+        if feedback is not None:
+            feedback.set_click_volume(volume)
 
     def save(self) -> None:
         try:
